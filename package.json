@@ -1,0 +1,401 @@
+{
+  "name": "agent-review",
+  "displayName": "Inline Accept",
+  "description": "Accept or reject changes made by any coding agent, inside the file, with line-level control, risk insights, and undo/redo.",
+  "version": "0.5.0",
+  "publisher": "local",
+  "private": true,
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./src/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Inline Accept runs git in the folder."
+    },
+    "virtualWorkspaces": false
+  },
+  "scripts": {
+    "test": "node --test 'test/*.test.js'",
+    "package": "npx --yes @vscode/vsce package"
+  },
+  "contributes": {
+    "configuration": {
+      "title": "Inline Accept",
+      "properties": {
+        "agentReview.openInlineDiff": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the inline red and green diff when you open a file with changes waiting for review."
+        },
+        "agentReview.autoUpgradeActiveTab": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically switch an already-open clean file into the inline diff when an agent edits it."
+        },
+        "agentReview.onlyFolders": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Only review project folders with these names. Empty means every local project you open."
+        },
+        "agentReview.extraSkipDirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Extra directory names to skip when tracking agent changes."
+        },
+        "agentReview.notify": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a message when an agent's changes first appear."
+        },
+        "agentReview.autoNext": {
+          "type": "boolean",
+          "default": true,
+          "description": "After you accept or reject a change, show the next one."
+        },
+        "agentReview.showActionHints": {
+          "type": "boolean",
+          "default": true,
+          "description": "Highlight the change under the cursor and show coloured Accept / Reject hints at the end of its first line."
+        }
+      }
+    },
+    "colors": [
+      {
+        "id": "agentReview.acceptBackground",
+        "description": "Background of the inline Accept hint.",
+        "defaults": { "dark": "#238636", "light": "#1f883d", "highContrast": "#238636", "highContrastLight": "#1f883d" }
+      },
+      {
+        "id": "agentReview.acceptForeground",
+        "description": "Text of the inline Accept hint.",
+        "defaults": { "dark": "#ffffff", "light": "#ffffff", "highContrast": "#ffffff", "highContrastLight": "#ffffff" }
+      },
+      {
+        "id": "agentReview.rejectBackground",
+        "description": "Background of the inline Reject hint.",
+        "defaults": { "dark": "#da3633", "light": "#cf222e", "highContrast": "#da3633", "highContrastLight": "#cf222e" }
+      },
+      {
+        "id": "agentReview.rejectForeground",
+        "description": "Text of the inline Reject hint.",
+        "defaults": { "dark": "#ffffff", "light": "#ffffff", "highContrast": "#ffffff", "highContrastLight": "#ffffff" }
+      },
+      {
+        "id": "agentReview.focusedChangeBorder",
+        "description": "Left edge marking the change under the cursor.",
+        "defaults": { "dark": "#4daafc", "light": "#0969da", "highContrast": "#f38518", "highContrastLight": "#0f4a85" }
+      }
+    ],
+    "configurationDefaults": {
+      "diffEditor.codeLens": true,
+      "diffEditor.renderSideBySide": false
+    },
+    "commands": [
+      {
+        "command": "agentReview.open",
+        "title": "Review File",
+        "category": "Inline Accept",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "agentReview.openPlain",
+        "title": "Show Plain File",
+        "category": "Inline Accept",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "agentReview.next",
+        "title": "Next Change",
+        "category": "Inline Accept",
+        "icon": "$(arrow-down)"
+      },
+      {
+        "command": "agentReview.previous",
+        "title": "Previous Change",
+        "category": "Inline Accept",
+        "icon": "$(arrow-up)"
+      },
+      {
+        "command": "agentReview.acceptChange",
+        "title": "Accept Change at Cursor",
+        "category": "Inline Accept"
+      },
+      {
+        "command": "agentReview.rejectChange",
+        "title": "Reject Change at Cursor",
+        "category": "Inline Accept"
+      },
+      {
+        "command": "agentReview.acceptSelection",
+        "title": "Accept Selected Lines",
+        "category": "Inline Accept"
+      },
+      {
+        "command": "agentReview.rejectSelection",
+        "title": "Reject Selected Lines",
+        "category": "Inline Accept"
+      },
+      {
+        "command": "agentReview.rejectWithNote",
+        "title": "Reject with Note for Agent",
+        "category": "Inline Accept",
+        "icon": "$(comment)"
+      },
+      {
+        "command": "agentReview.acceptFile",
+        "title": "Accept File",
+        "category": "Inline Accept",
+        "icon": "$(check)"
+      },
+      {
+        "command": "agentReview.rejectFile",
+        "title": "Reject File",
+        "category": "Inline Accept",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "agentReview.deferFile",
+        "title": "Defer File for Later",
+        "category": "Inline Accept",
+        "icon": "$(bookmark)"
+      },
+      {
+        "command": "agentReview.acceptAll",
+        "title": "Accept All",
+        "category": "Inline Accept",
+        "icon": "$(check-all)"
+      },
+      {
+        "command": "agentReview.rejectAll",
+        "title": "Reject All",
+        "category": "Inline Accept",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "agentReview.undo",
+        "title": "Undo Last Accept or Reject",
+        "category": "Inline Accept",
+        "icon": "$(history)"
+      },
+      {
+        "command": "agentReview.redo",
+        "title": "Redo Last Undo",
+        "category": "Inline Accept",
+        "icon": "$(redo)"
+      },
+      {
+        "command": "agentReview.copyFeedback",
+        "title": "Copy Rejection Feedback for Agent",
+        "category": "Inline Accept",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "agentReview.nextRisk",
+        "title": "Jump to Next Risky Change",
+        "category": "Inline Accept",
+        "icon": "$(warning)"
+      },
+      {
+        "command": "agentReview.toggleSideBySide",
+        "title": "Toggle Inline / Side-by-Side Diff",
+        "category": "Inline Accept",
+        "icon": "$(split-horizontal)"
+      },
+      {
+        "command": "agentReview.walkthrough",
+        "title": "Start Guided Review",
+        "category": "Inline Accept",
+        "icon": "$(compass)"
+      },
+      {
+        "command": "agentReview.menu",
+        "title": "Show Menu",
+        "category": "Inline Accept"
+      },
+      {
+        "command": "agentReview.ignoreFile",
+        "title": "Stop Reviewing This File",
+        "category": "Inline Accept"
+      },
+      {
+        "command": "agentReview.allInOne",
+        "title": "Show All Files in One View",
+        "category": "Inline Accept"
+      }
+    ],
+    "views": {
+      "agentReview": [
+        {
+          "id": "agentReview.sidebar",
+          "name": "Review",
+          "type": "webview",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "menus": {
+      "editor/title": [
+        {
+          "command": "agentReview.previous",
+          "when": "agentReview.active",
+          "group": "navigation@1"
+        },
+        {
+          "command": "agentReview.next",
+          "when": "agentReview.active",
+          "group": "navigation@2"
+        },
+        {
+          "command": "agentReview.acceptFile",
+          "when": "agentReview.active",
+          "group": "navigation@3"
+        },
+        {
+          "command": "agentReview.rejectFile",
+          "when": "agentReview.active",
+          "group": "navigation@4"
+        },
+        {
+          "command": "agentReview.undo",
+          "when": "agentReview.canUndo",
+          "group": "navigation@5"
+        },
+        {
+          "command": "agentReview.redo",
+          "when": "agentReview.canRedo",
+          "group": "navigation@6"
+        },
+        {
+          "command": "agentReview.openPlain",
+          "when": "agentReview.active && agentReview.inDiff",
+          "group": "navigation@7"
+        },
+        {
+          "command": "agentReview.open",
+          "when": "agentReview.active && !agentReview.inDiff",
+          "group": "navigation@7"
+        },
+        {
+          "command": "agentReview.rejectWithNote",
+          "when": "agentReview.active",
+          "group": "1_agentReview@1"
+        },
+        {
+          "command": "agentReview.deferFile",
+          "when": "agentReview.active",
+          "group": "1_agentReview@2"
+        },
+        {
+          "command": "agentReview.toggleSideBySide",
+          "when": "agentReview.inDiff",
+          "group": "1_agentReview@3"
+        },
+        {
+          "command": "agentReview.copyFeedback",
+          "when": "agentReview.count > 0 || agentReview.canUndo",
+          "group": "1_agentReview@4"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "agentReview.acceptSelection",
+          "when": "agentReview.active && editorHasSelection",
+          "group": "1_agentReview@1"
+        },
+        {
+          "command": "agentReview.rejectSelection",
+          "when": "agentReview.active && editorHasSelection",
+          "group": "1_agentReview@2"
+        },
+        {
+          "command": "agentReview.acceptChange",
+          "when": "agentReview.active && !editorHasSelection",
+          "group": "1_agentReview@1"
+        },
+        {
+          "command": "agentReview.rejectChange",
+          "when": "agentReview.active && !editorHasSelection",
+          "group": "1_agentReview@2"
+        },
+        {
+          "command": "agentReview.rejectWithNote",
+          "when": "agentReview.active",
+          "group": "1_agentReview@3"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "agentReview.acceptChange",
+        "key": "alt+enter",
+        "when": "editorTextFocus && agentReview.active && !editorHasSelection"
+      },
+      {
+        "command": "agentReview.acceptSelection",
+        "key": "alt+enter",
+        "when": "editorTextFocus && agentReview.active && editorHasSelection"
+      },
+      {
+        "command": "agentReview.rejectChange",
+        "key": "alt+shift+enter",
+        "when": "editorTextFocus && agentReview.active && !editorHasSelection"
+      },
+      {
+        "command": "agentReview.rejectSelection",
+        "key": "alt+shift+enter",
+        "when": "editorTextFocus && agentReview.active && editorHasSelection"
+      },
+      {
+        "command": "agentReview.next",
+        "key": "ctrl+alt+down",
+        "when": "agentReview.count > 0"
+      },
+      {
+        "command": "agentReview.previous",
+        "key": "ctrl+alt+up",
+        "when": "agentReview.count > 0"
+      },
+      {
+        "command": "agentReview.undo",
+        "key": "ctrl+alt+z",
+        "when": "agentReview.canUndo"
+      },
+      {
+        "command": "agentReview.redo",
+        "key": "ctrl+alt+shift+z",
+        "when": "agentReview.canRedo"
+      },
+      {
+        "command": "agentReview.nextRisk",
+        "key": "ctrl+alt+r",
+        "when": "agentReview.count > 0"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "agentReview",
+          "title": "Inline Accept",
+          "icon": "media/icon.svg"
+        }
+      ]
+    }
+  }
+}
