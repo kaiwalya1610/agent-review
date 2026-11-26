@@ -73,6 +73,48 @@
           "type": "boolean",
           "default": true,
           "description": "Highlight the change under the cursor and show coloured Accept / Reject hints at the end of its first line."
+        },
+        "agentReview.explain.provider": {
+          "type": "string",
+          "enum": [
+            "cursor",
+            "clipboard"
+          ],
+          "enumDescriptions": [
+            "Ask a read-only Cursor SDK agent and show its answer under the change.",
+            "Copy the prompt; you paste it into any agent and paste its answer back."
+          ],
+          "default": "cursor",
+          "description": "Who answers Why? on a change."
+        },
+        "agentReview.explain.model": {
+          "type": "string",
+          "default": "Grok 4.7",
+          "description": "Cursor model for Why?, matched against Cursor's model list by id, name or alias."
+        },
+        "agentReview.explain.effort": {
+          "type": "string",
+          "default": "high",
+          "description": "Reasoning effort for the Why? model. Why? fails, naming the options, if the model doesn't offer it."
+        },
+        "agentReview.explain.fast": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use the model's fast mode for Why?. Why? fails, naming the options, if the model doesn't offer it."
+        },
+        "agentReview.explain.timeoutSeconds": {
+          "type": "number",
+          "default": 120,
+          "minimum": 10,
+          "maximum": 600,
+          "description": "Stop a Why? run after this many seconds."
+        },
+        "agentReview.explain.contextLines": {
+          "type": "number",
+          "default": 30,
+          "minimum": 0,
+          "maximum": 200,
+          "description": "Lines of code around the change that Why? sends to the agent."
         }
       }
     },
@@ -263,6 +305,41 @@
         "command": "agentReview.allInOne",
         "title": "Show All Files in One View",
         "category": "Inline Accept"
+      },
+      {
+        "command": "agentReview.explainChange",
+        "title": "Explain This Change (Why?)",
+        "category": "Inline Accept",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "agentReview.explainRegenerate",
+        "title": "Regenerate",
+        "category": "Inline Accept",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "agentReview.explainCopy",
+        "title": "Copy",
+        "category": "Inline Accept",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "agentReview.explainPaste",
+        "title": "Paste Answer for Why?",
+        "category": "Inline Accept",
+        "icon": "$(clippy)"
+      },
+      {
+        "command": "agentReview.explainClose",
+        "title": "Close",
+        "category": "Inline Accept",
+        "icon": "$(close)"
+      },
+      {
+        "command": "agentReview.explainSignIn",
+        "title": "Sign in to Cursor for Why?",
+        "category": "Inline Accept"
       }
     ],
     "views": {
@@ -363,6 +440,47 @@
           "command": "agentReview.rejectWithNote",
           "when": "agentReview.active",
           "group": "1_agentReview@3"
+        },
+        {
+          "command": "agentReview.explainChange",
+          "when": "agentReview.active",
+          "group": "1_agentReview@4"
+        }
+      ],
+      "comments/commentThread/title": [
+        {
+          "command": "agentReview.explainRegenerate",
+          "group": "navigation@1",
+          "when": "commentController == agentReview.explain && (commentThread == agentReview.explain.ready || commentThread == agentReview.explain.error)"
+        },
+        {
+          "command": "agentReview.explainPaste",
+          "group": "navigation@2",
+          "when": "commentController == agentReview.explain && (commentThread == agentReview.explain.pasting || commentThread == agentReview.explain.error)"
+        },
+        {
+          "command": "agentReview.explainCopy",
+          "group": "navigation@3",
+          "when": "commentController == agentReview.explain"
+        },
+        {
+          "command": "agentReview.explainClose",
+          "group": "navigation@4",
+          "when": "commentController == agentReview.explain"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "agentReview.explainRegenerate",
+          "when": "false"
+        },
+        {
+          "command": "agentReview.explainCopy",
+          "when": "false"
+        },
+        {
+          "command": "agentReview.explainClose",
+          "when": "false"
         }
       ]
     },

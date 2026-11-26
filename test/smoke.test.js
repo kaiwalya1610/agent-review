@@ -53,7 +53,7 @@ test('extension activates, announces once, and drives commands including undo/re
     const r = await require('../src/extension').activate({ subscriptions: subs, storageUri: uri(root + '-store') });
     global.__ar.make = (root2, store2) => { const x = new r.constructor({ subscriptions: [], storageUri: uri(store2) }); return x; };
     assert.equal(ctx['agentReview.active'], false);
-    assert.equal(Object.keys(cmds).length, 23);
+    assert.equal(Object.keys(cmds).length, 29);
 
     const t = r.folders.get(root).tracker;
     for (const v of ['a\nB\nc\nd\n', 'a\nB\nC\nd\n']) { fs.writeFileSync(path.join(root, 'a.txt'), v); await t.changed(['a.txt']); await r.refreshing; }
