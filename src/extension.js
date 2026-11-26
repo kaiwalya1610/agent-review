@@ -86,7 +86,7 @@ class Review {
     this.sidebar = new Sidebar(this);
     // "Why?" explanations
     this.threads = new ExplainThreads(vscode);
-    this.inflight = new Map();   // explainKey -> promise of a run
+    this.inflight = new Map();   // threadKey -> promise of a run
     this.running = new Set();    // AbortControllers of runs still going
     this.sdkLoader = () => loadSdk();
     this.sdk = null;
@@ -320,11 +320,18 @@ class Review {
         const uri = Uri.file(path.join(root, p.path));
         const risk = riskReport(p.path, p.hunks, p.kind, p.totalLines);
         const docSyms = await this.lookupSymbols(uri, `${p.time}:${p.text.length}:${p.changes}`);
-        const annotated = annotateHunks(p.hunks, p.text, docSyms, p.kind).map(h => ({
-          ...h,
-          risks: (risk.byHunk[h.index] || []).map(r => ({ level: r.level, label: r.label, line: r.line, category: r.category })),
-          explainKey: explainKey(root, p.path, h.key.oldText, h.key.newText),
-        }));
+        const seen = new Map();
+        const annotated = annotateHunks(p.hunks, p.text, docSyms, p.kind).map(h => {
+          const ek = explainKey(root, p.path, h.key.oldText, h.key.newText);
+          const n = seen.get(ek) || 0;
+          seen.set(ek, n + 1);
+          return {
+            ...h,
+            risks: (risk.byHunk[h.index] || []).map(r => ({ level: r.level, label: r.label, line: r.line, category: r.category })),
+            explainKey: ek,
+            threadKey: `${ek}#${n}`,
+          };
+        });
         all.push({
           ...p,
           hunks: annotated,
@@ -351,7 +358,7 @@ class Review {
     this.knownPending = new Set(all.map(f => f.uri.fsPath));
     if (all.length) this.recapDismissed = false;
     this.summary = all;
-    this.threads.retain(new Set(all.flatMap(f => f.hunks.map(h => h.explainKey))));
+    this.threads.retain(new Set(all.flatMap(f => f.hunks.map(h => h.threadKey))));
     this.decided = all.length ? decided : 0;
     const changes = all.reduce((n, f) => n + f.changes, 0);
     this.total = this.decided + changes;
@@ -856,9 +863,9 @@ class Review {
     }
     return this.explainCache;
   }
-  hunkByExplainKey(key) {
+  hunkByThreadKey(key) {
     for (const f of this.summary) {
-      const h = f.hunks.find(x => x.explainKey === key);
+      const h = f.hunks.find(x => x.threadKey === key);
       if (h) return { f, h };
     }
     return null;
@@ -900,27 +907,27 @@ class Review {
     if (process.env.CURSOR_API_KEY) return true;
     try { return (await sdk.Cursor.auth.status()).status === 'logged-in'; } catch { return false; }
   }
-  showAnswer(key, uri, range, markdown, by, prompt) {
+  showAnswer(key, uri, range, markdown, by, prompt, cacheKey) {
     const pasted = by === 'pasted';
     const clean = sanitizeExplanation(markdown);
     const title = `Likely why · ${pasted ? 'pasted from your agent' : `inferred by ${by}`}`;
     if (!this.threads.available) return this.showOutside(`## ${title}\n\n${clean}`);
-    this.threads.show(key, uri, range, { state: 'ready', title, markdown: clean, author: pasted ? 'Your agent' : by, prompt });
+    this.threads.show(key, uri, range, { state: 'ready', title, markdown: clean, author: pasted ? 'Your agent' : by, prompt, cacheKey });
   }
   async showOutside(content) {
     const doc = await vscode.workspace.openTextDocument({ language: 'markdown', content });
     await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn && vscode.ViewColumn.Beside, preview: true });
   }
-  async explainByPaste(key, uri, range, prompt, note) {
+  async explainByPaste(key, cacheKey, uri, range, prompt, note) {
     await vscode.env.clipboard.writeText(prompt);
-    this.lastPaste = { key, uri, range, prompt };
+    this.lastPaste = { key, cacheKey, uri, range, prompt };
     if (note) vscode.window.setStatusBarMessage(note, 5000);
     if (!this.threads.available) {
       vscode.window.showInformationMessage("Why? prompt copied. Paste it into your agent's chat, copy its answer, then run 'Inline Accept: Paste Answer for Why?'.");
       return;
     }
     this.threads.show(key, uri, range, {
-      state: 'pasting', title: 'Why? · waiting for your agent', author: 'Inline Accept', prompt,
+      state: 'pasting', title: 'Why? · waiting for your agent', author: 'Inline Accept', prompt, cacheKey,
       markdown: "Prompt copied. Paste it into your agent's chat, copy the answer, then click **Paste answer** (clipboard icon above).",
     });
   }
@@ -929,18 +936,18 @@ class Review {
     if (!t) return vscode.window.setStatusBarMessage('No agent change here to explain', 3000);
     if (t.fMeta && t.fMeta.kind === 'deleted') return vscode.window.setStatusBarMessage('Why? works on added or changed lines', 3000);
     if (!t.hunk) return vscode.window.setStatusBarMessage('Put the cursor on a change first', 3000);
-    const k = t.hunk.explainKey, range = this.explainRange(t.hunk);
-    const hit = !(opts && opts.regenerate) && (await this.cache()).get(k);
-    if (hit) return this.showAnswer(k, t.uri, range, hit.markdown, hit.provider);
+    const ck = t.hunk.explainKey, tk = t.hunk.threadKey, range = this.explainRange(t.hunk);
+    const hit = !(opts && opts.regenerate) && (await this.cache()).get(ck);
+    if (hit) return this.showAnswer(tk, t.uri, range, hit.markdown, hit.provider, undefined, ck);
     const prompt = this.explainPrompt(t);
-    if (this.cfg('explain.provider', 'cursor') === 'clipboard') return this.explainByPaste(k, t.uri, range, prompt);
+    if (this.cfg('explain.provider', 'cursor') === 'clipboard') return this.explainByPaste(tk, ck, t.uri, range, prompt);
 
     const consentKey = 'agentReview.explain.consent.cursor', ws = this.context.workspaceState;
     if (!(ws && ws.get(consentKey))) {
       const pick = await vscode.window.showInformationMessage(
         `Why? sends this change and up to ${this.cfg('explain.contextLines', 30)} nearby lines of ${path.basename(t.uri.fsPath)} to Cursor (${this.wantedModel().name}). The agent cannot change files, but it can read any file your account can read on this computer, inside or outside this folder, and anything it reads goes to Cursor too.`,
         { modal: true }, 'Allow in this workspace', 'Copy prompt instead');
-      if (pick === 'Copy prompt instead') return this.explainByPaste(k, t.uri, range, prompt);
+      if (pick === 'Copy prompt instead') return this.explainByPaste(tk, ck, t.uri, range, prompt);
       if (pick !== 'Allow in this workspace') return;
       if (ws) await ws.update(consentKey, true);
     }
@@ -950,22 +957,22 @@ class Review {
       if (ok !== 'Send anyway') return;
     }
     const sdk = this.loadCursor();
-    if (!sdk) return this.explainByPaste(k, t.uri, range, prompt, "Cursor SDK could not load. Paste your agent's answer instead.");
+    if (!sdk) return this.explainByPaste(tk, ck, t.uri, range, prompt, "Cursor SDK could not load. Paste your agent's answer instead.");
     if (!await this.signedIn(sdk)) {
       const pick = await vscode.window.showInformationMessage('Why? uses Cursor. Sign in first.', 'Sign in', 'Copy prompt instead');
       if (pick === 'Sign in') return this.signIn();
-      if (pick === 'Copy prompt instead') return this.explainByPaste(k, t.uri, range, prompt);
+      if (pick === 'Copy prompt instead') return this.explainByPaste(tk, ck, t.uri, range, prompt);
       return;
     }
-    if (this.inflight.has(k)) return this.inflight.get(k);
+    if (this.inflight.has(tk)) return this.inflight.get(tk);
     if (this.inflight.size >= 2) return vscode.window.setStatusBarMessage('Two explanations are already running', 3000);
-    const p = this.runExplain(sdk, k, t.uri, range, prompt, t.m.root).finally(() => {
-      if (this.inflight.get(k) === p) this.inflight.delete(k);
+    const p = this.runExplain(sdk, tk, ck, t.uri, range, prompt, t.m.root).finally(() => {
+      if (this.inflight.get(tk) === p) this.inflight.delete(tk);
     });
-    this.inflight.set(k, p);
+    this.inflight.set(tk, p);
     return p;
   }
-  async runExplain(sdk, k, uri, range, prompt, root) {
+  async runExplain(sdk, tk, ck, uri, range, prompt, root) {
     const secs = Number(this.cfg('explain.timeoutSeconds', 120)) || 120;
     const ac = new AbortController();
     let timedOut = false, label = 'Cursor';
@@ -973,11 +980,11 @@ class Review {
     if (timer && typeof timer.unref === 'function') timer.unref();
     this.running.add(ac);
     const loading = markdown => {
-      const meta = this.threads.meta(k);
-      if (meta && meta.state === 'loading') this.threads.show(k, meta.uri, meta.range, { state: 'loading', title: `Asking ${label}…`, markdown, author: 'Cursor' });
+      const meta = this.threads.meta(tk);
+      if (meta && meta.state === 'loading') this.threads.show(tk, meta.uri, meta.range, { state: 'loading', title: `Asking ${label}…`, markdown, author: 'Cursor' });
     };
-    this.threads.show(k, uri, range, { state: 'loading', title: 'Asking Cursor…', markdown: '$(loading~spin) Asking Cursor…', author: 'Cursor', prompt });
-    this.threads.setAbort(k, () => ac.abort());
+    this.threads.show(tk, uri, range, { state: 'loading', title: 'Asking Cursor…', markdown: '$(loading~spin) Asking Cursor…', author: 'Cursor', prompt, cacheKey: ck });
+    this.threads.setAbort(tk, () => ac.abort());
     try {
       const choice = await this.modelFor(sdk, ac.signal);
       label = `Cursor (${choice.label})`;
@@ -987,18 +994,18 @@ class Review {
         selection: choice.selection, signal: ac.signal, onText: loading,
       });
       const by = out.model && out.model.id && out.model.id !== choice.selection.id ? `Cursor (${out.model.id})` : label;
-      await (await this.cache()).set(k, { markdown: out.text, provider: by });
-      const now = this.hunkByExplainKey(k);
+      await (await this.cache()).set(ck, { markdown: out.text, provider: by });
+      const now = this.hunkByThreadKey(tk);
       if (!now) { vscode.window.setStatusBarMessage('That change was decided before the answer arrived. The answer is saved.', 5000); return; }
-      this.showAnswer(k, now.f.uri, this.explainRange(now.h), out.text, by, prompt);
+      this.showAnswer(tk, now.f.uri, this.explainRange(now.h), out.text, by, prompt, ck);
     } catch (e) {
       if (ac.signal.aborted && !timedOut) return; // closed by the person, or the window is closing
       const msg = sanitizeExplanation(timedOut ? `Cursor took longer than ${secs} s.` : (e && e.message) || 'Cursor could not answer.');
-      const now = this.hunkByExplainKey(k);
+      const now = this.hunkByThreadKey(tk);
       if (!now) return;
       if (!this.threads.available) { vscode.window.showWarningMessage(`Why?: ${msg}`); return; }
-      this.threads.show(k, now.f.uri, this.explainRange(now.h), {
-        state: 'error', title: 'Why? · no answer', author: 'Inline Accept', prompt,
+      this.threads.show(tk, now.f.uri, this.explainRange(now.h), {
+        state: 'error', title: 'Why? · no answer', author: 'Inline Accept', prompt, cacheKey: ck,
         markdown: `**No answer.** ${msg}\n\nUse Regenerate to try again, or Copy to get the prompt for another agent.`,
       });
     } finally {
@@ -1008,7 +1015,7 @@ class Review {
   }
   async explainAgain(thread) {
     const meta = thread && this.threads.meta(thread);
-    const now = meta && this.hunkByExplainKey(meta.key);
+    const now = meta && this.hunkByThreadKey(meta.key);
     if (!now) return vscode.window.setStatusBarMessage('That change is no longer waiting for review', 3000);
     return this.explainChange(now.f.uri, now.h.key, { regenerate: true });
   }
@@ -1025,9 +1032,10 @@ class Review {
     const text = String((await vscode.env.clipboard.readText()) || '');
     if (!text.trim() || (meta.prompt && text.trim() === meta.prompt.trim())) return vscode.window.setStatusBarMessage("Copy your agent's answer first", 3000);
     const markdown = sanitizeExplanation(text).trim();
-    await (await this.cache()).set(meta.key, { markdown, provider: 'pasted' });
-    const now = this.hunkByExplainKey(meta.key);
-    this.showAnswer(meta.key, now ? now.f.uri : meta.uri, now ? this.explainRange(now.h) : meta.range, markdown, 'pasted', meta.prompt);
+    const ck = meta.cacheKey || meta.key;
+    await (await this.cache()).set(ck, { markdown, provider: 'pasted' });
+    const now = this.hunkByThreadKey(meta.key);
+    this.showAnswer(meta.key, now ? now.f.uri : meta.uri, now ? this.explainRange(now.h) : meta.range, markdown, 'pasted', meta.prompt, ck);
   }
   explainClose(thread) {
     const meta = thread && this.threads.meta(thread);

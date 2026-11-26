@@ -23,7 +23,7 @@ class ExplainThreads {
     return md;
   }
 
-  show(key, uri, range, { state, title, markdown, author, prompt }) {
+  show(key, uri, range, { state, title, markdown, author, prompt, cacheKey }) {
     if (!this.controller) return;
     let item = this.items.get(key);
     if (item && item.thread.disposed) { this.byThread.delete(item.thread); this.items.delete(key); item = null; }
@@ -35,7 +35,7 @@ class ExplainThreads {
     };
     if (!item) {
       const thread = this.controller.createCommentThread(uri, range, [comment]);
-      item = { thread, meta: { key, uri, range, prompt: undefined, abort: undefined } };
+      item = { thread, meta: { key, uri, range, prompt: undefined, cacheKey: undefined, abort: undefined } };
       this.items.set(key, item);
       this.byThread.set(thread, key);
     } else {
@@ -49,6 +49,7 @@ class ExplainThreads {
     if (this.vs.CommentThreadCollapsibleState) t.collapsibleState = this.vs.CommentThreadCollapsibleState.Expanded;
     Object.assign(item.meta, { uri, range: range || item.meta.range, state, title, markdown, author });
     if (prompt !== undefined) item.meta.prompt = prompt;
+    if (cacheKey !== undefined) item.meta.cacheKey = cacheKey;
     if (state !== 'loading') item.meta.abort = undefined;
   }
 

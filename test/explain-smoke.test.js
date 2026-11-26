@@ -148,12 +148,12 @@ test('Why? explains a change inline through the Cursor SDK, with consent, cache,
     // Stale: the change is rejected while the agent is answering -> no thread on old lines, answer kept
     sdk.script = { delay: 150, result: { status: 'finished', result: '### What changed\nLate.' } };
     const n = await edit('n.py', 'n = 1\n', 'n = 2\n');
-    const nKey = n.f.hunks[0].explainKey;
+    const nKey = n.f.hunks[0].explainKey, nThreadKey = n.f.hunks[0].threadKey;
     const running = cmds['agentReview.explainChange'](n.uri, n.key);
     await new Promise(f => setTimeout(f, 20));
     await cmds['agentReview.rejectFile'](n.uri);
     await running;
-    assert.equal(r.threads.meta(nKey), undefined);
+    assert.equal(r.threads.meta(nThreadKey), undefined);
     assert.ok(h.statuses.some(x => /decided before the answer arrived/.test(x)));
     assert.equal((await r.cache()).get(nKey).markdown, '### What changed\nLate.');
 
@@ -219,6 +219,15 @@ test('Why? explains a change inline through the Cursor SDK, with consent, cache,
     cmds['agentReview.explainClose'](h.lastThread());
     await Promise.all([pFirst, pSecond]);
     sdk.script = {};
+
+    // Two identical changes in one file get distinct threadKeys, so Why? on line 7 lands on line 7
+    const dup = await edit('dup.py', 'a = 1\nb1\nb2\nb3\nb4\nb5\nb6\na = 1\n', 'a = 2\nb1\nb2\nb3\nb4\nb5\nb6\na = 2\n');
+    assert.equal(dup.f.hunks.length, 2);
+    assert.equal(dup.f.hunks[0].lineStart, 0);
+    assert.equal(dup.f.hunks[1].lineStart, 7);
+    sdk.script = { result: { status: 'finished', result: '### What changed\nUpdated a.' } };
+    await cmds['agentReview.explainChange'](dup.uri, dup.f.hunks[1].key);
+    assert.equal(h.lastThread().range.start.line, 7);
 
     // Two at a time; the window closing stops both
     sdk.script = { hang: true };
