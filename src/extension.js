@@ -10,6 +10,7 @@ const { buildExplainPrompt, contextAround, sanitizeExplanation, explainKey } = r
 const { DEFAULT_MODEL, resolveModel, abortable, runCursor, loadSdk } = require('./explain/cursor');
 const { ExplainCache } = require('./explain/cache');
 const { ExplainThreads } = require('./explain/threads');
+const { detectSecrets } = require('./explain/secrets');
 
 const SCHEME = 'agent-review';
 const { Uri, Range } = vscode;
@@ -871,11 +872,14 @@ class Review {
     return null;
   }
   explainRange(h) { return new Range(h.lineStart, 0, Math.max(h.lineStart, h.lineEnd), 0); }
-  explainPrompt(t) {
+  explainContext(t) {
     const h = t.hunk, f = t.fMeta, text = f.text || '';
     const n = Math.max(0, Number(this.cfg('explain.contextLines', 30)) || 0);
     // A pure deletion sits between lines: keep the line after it as context.
-    const ctx = h.key.newText ? contextAround(text, h.lineStart, h.lineEnd, n) : contextAround(text, h.lineStart, h.lineStart - 1, n);
+    return h.key.newText ? contextAround(text, h.lineStart, h.lineEnd, n) : contextAround(text, h.lineStart, h.lineStart - 1, n);
+  }
+  explainPrompt(t) {
+    const h = t.hunk, f = t.fMeta, ctx = this.explainContext(t);
     return buildExplainPrompt({
       path: f.path, symbol: h.symbol, lineStart: h.lineStart, lineEnd: h.lineEnd,
       kind: f.kind === 'created' ? 'created' : 'modified',
@@ -951,7 +955,8 @@ class Review {
       if (pick !== 'Allow in this workspace') return;
       if (ws) await ws.update(consentKey, true);
     }
-    const secrets = [...new Set((t.hunk.risks || []).filter(x => x.category === 'security').map(x => x.label))];
+    const ctx = this.explainContext(t);
+    const secrets = detectSecrets([t.hunk.key.oldText, t.hunk.key.newText, ctx.before, ctx.after].filter(Boolean).join('\n'));
     if (secrets.length) {
       const ok = await vscode.window.showWarningMessage(`This change may contain a secret (${secrets.join(', ')}). Send it to Cursor anyway?`, { modal: true }, 'Send anyway');
       if (ok !== 'Send anyway') return;

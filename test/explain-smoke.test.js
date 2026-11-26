@@ -144,6 +144,13 @@ test('Why? explains a change inline through the Cursor SDK, with consent, cache,
     await cmds['agentReview.explainChange'](s.uri, s.key);
     assert.match(h.warned.at(-1), /may contain a secret \(api_key\)\. Send it to Cursor anyway\?/); assert.equal(sdk.created.length, 2);
     h.warnReply = 'Send anyway'; await cmds['agentReview.explainChange'](s.uri, s.key); assert.equal(sdk.created.length, 3);
+    h.warnReply = undefined;
+    const sc = await edit('sc.py', 'dbPassword = "hunter2"\ny = 1\n', 'dbPassword = "hunter2"\ny = 2\n');
+    const warnBefore = h.warned.length;
+    await cmds['agentReview.explainChange'](sc.uri, sc.key);
+    assert.equal(h.warned.length, warnBefore + 1);
+    assert.match(h.warned.at(-1), /may contain a secret \(dbPassword\)\. Send it to Cursor anyway\?/);
+    assert.equal(sdk.created.length, 3);
 
     // Stale: the change is rejected while the agent is answering -> no thread on old lines, answer kept
     sdk.script = { delay: 150, result: { status: 'finished', result: '### What changed\nLate.' } };
