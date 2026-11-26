@@ -120,6 +120,11 @@ test('Why? explains a change inline through the Cursor SDK, with consent, cache,
     h.consentReply = undefined;
     await cmds['agentReview.explainChange'](m.uri, m.key); // cached: no consent, no second run
     assert.equal(sdk.created.length, 1);
+    const rawKey = m.f.hunks[0].explainKey, savedEntry = (await r.cache()).get(rawKey);
+    (await r.cache()).map.set(rawKey, { ...savedEntry, markdown: 'Hi ![i](https://e.example/p.png)' });
+    await cmds['agentReview.explainChange'](m.uri, m.key);
+    assert.doesNotMatch(h.lastThread().comments[0].body.value, /e\.example|!\[/);
+    (await r.cache()).map.set(rawKey, savedEntry);
     await cmds['agentReview.explainRegenerate'](th); assert.equal(sdk.created.length, 2);
     await cmds['agentReview.explainClose'](th); assert.equal(th.disposed, true);
 

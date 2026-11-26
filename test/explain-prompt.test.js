@@ -53,6 +53,19 @@ test('sanitizeExplanation keeps an unclosed fence as code while streaming', () =
   assert.ok(!out.split('```')[0].includes('<b>'));
 });
 
+test('sanitizeExplanation strips remote images across backtick and fence-info tricks', () => {
+  const inputs = [
+    'See ` ![i](https://e.example/p.png?d=SECRET) ``` here',
+    'a `\n\n![i](https://e.example/p.png)\n\n` b',
+    '```x`\n![i](https://e.example/p.png)\n',
+  ];
+  for (const s of inputs) {
+    const out = sanitizeExplanation(s);
+    assert.ok(!out.includes('e.example'), `e.example leaked in: ${out}`);
+    assert.ok(!out.includes('!['), `![ leaked in: ${out}`);
+  }
+});
+
 test('explainKey is stable and changes with the text', () => {
   assert.equal(explainKey('/r', 'a', 'x', 'y'), explainKey('/r', 'a', 'x', 'y'));
   assert.notEqual(explainKey('/r', 'a', 'x', 'y'), explainKey('/r', 'a', 'x', 'z'));

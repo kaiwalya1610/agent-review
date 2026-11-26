@@ -902,9 +902,10 @@ class Review {
   }
   showAnswer(key, uri, range, markdown, by, prompt) {
     const pasted = by === 'pasted';
+    const clean = sanitizeExplanation(markdown);
     const title = `Likely why · ${pasted ? 'pasted from your agent' : `inferred by ${by}`}`;
-    if (!this.threads.available) return this.showOutside(`## ${title}\n\n${markdown}`);
-    this.threads.show(key, uri, range, { state: 'ready', title, markdown, author: pasted ? 'Your agent' : by, prompt });
+    if (!this.threads.available) return this.showOutside(`## ${title}\n\n${clean}`);
+    this.threads.show(key, uri, range, { state: 'ready', title, markdown: clean, author: pasted ? 'Your agent' : by, prompt });
   }
   async showOutside(content) {
     const doc = await vscode.workspace.openTextDocument({ language: 'markdown', content });

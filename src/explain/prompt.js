@@ -107,9 +107,7 @@ function buildExplainPrompt(input) {
 const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 
 function cleanProse(text) {
-  const spans = [];
-  let s = text.replace(/(`+)([\s\S]*?)\1/g, m => `\u0000${spans.push(m) - 1}\u0000`);
-  s = s
+  return text
     .replace(/^ {0,3}\[[^\]\n]+\]:[ \t]*\S.*$/gm, '')
     .replace(/<!--[\s\S]*?(-->|$)/g, '')
     .replace(/!\[([^\]\n]*)\]\([^)\n]*\)/g, '$1')
@@ -120,7 +118,6 @@ function cleanProse(text) {
     .replace(/<\/?[a-zA-Z][^>]*>/g, '')
     .replace(/\b(?:command:|file:\/\/|vscode:\/\/|data:)\S*/gi, '')
     .replace(/!\[/g, '[');
-  return s.replace(/\u0000(\d+)\u0000/g, (_, n) => spans[Number(n)]);
 }
 
 function sanitizeExplanation(md) {
@@ -135,7 +132,7 @@ function sanitizeExplanation(md) {
     if (fence) {
       out.push(line);
       if (m && m[1][0] === fence[0] && m[1].length >= fence.length && !line.trim().slice(m[1].length).trim()) fence = null;
-    } else if (m) {
+    } else if (m && !(m[1][0] === '`' && line.slice(m[0].length).includes('`'))) {
       flush(); out.push(line); fence = m[1];
     } else prose.push(line);
   }
