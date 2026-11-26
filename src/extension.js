@@ -358,7 +358,7 @@ class Review {
     this.knownPending = new Set(all.map(f => f.uri.fsPath));
     if (all.length) this.recapDismissed = false;
     this.summary = all;
-    this.threads.retain(new Set(all.flatMap(f => f.hunks.map(h => h.threadKey))));
+    this.threads.retain(new Map(all.flatMap(f => f.hunks.map(h => [h.threadKey, { uri: f.uri, range: this.explainRange(h) }]))));
     this.decided = all.length ? decided : 0;
     const changes = all.reduce((n, f) => n + f.changes, 0);
     this.total = this.decided + changes;
@@ -981,7 +981,9 @@ class Review {
     this.running.add(ac);
     const loading = markdown => {
       const meta = this.threads.meta(tk);
-      if (meta && meta.state === 'loading') this.threads.show(tk, meta.uri, meta.range, { state: 'loading', title: `Asking ${label}…`, markdown, author: 'Cursor' });
+      if (!meta || meta.state !== 'loading') return;
+      const now = this.hunkByThreadKey(tk);
+      this.threads.show(tk, now ? now.f.uri : meta.uri, now ? this.explainRange(now.h) : meta.range, { state: 'loading', title: `Asking ${label}…`, markdown, author: 'Cursor' });
     };
     this.threads.show(tk, uri, range, { state: 'loading', title: 'Asking Cursor…', markdown: '$(loading~spin) Asking Cursor…', author: 'Cursor', prompt, cacheKey: ck });
     this.threads.setAbort(tk, () => ac.abort());

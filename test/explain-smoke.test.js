@@ -229,6 +229,22 @@ test('Why? explains a change inline through the Cursor SDK, with consent, cache,
     await cmds['agentReview.explainChange'](dup.uri, dup.f.hunks[1].key);
     assert.equal(h.lastThread().range.start.line, 7);
 
+    // Moving change: while Why? runs, 2 lines are added above it -> thread moves to line 7
+    const mvBefore = '0\n1\n2\n3\n4\nx = 1\n', mvAfter = '0\n1\n2\n3\n4\nx = 2\n';
+    const mv = await edit('mv.py', mvBefore, mvAfter);
+    assert.equal(mv.f.hunks[0].lineStart, 5);
+    sdk.script = { delay: 120, deltas: ['### What changed\n', 'Moved.'], result: { status: 'finished', result: '### What changed\nMoved.' } };
+    const mvRun = cmds['agentReview.explainChange'](mv.uri, mv.key);
+    await new Promise(f => setTimeout(f, 20));
+    const mvThread = h.lastThread();
+    assert.equal(mvThread.range.start.line, 5);
+    fs.writeFileSync(path.join(root, 'mv.py'), 'p1\np2\n' + mvAfter);
+    await t.userSaved('mv.py'); await r.refresh();
+    assert.equal(mvThread.range.start.line, 7);
+    await mvRun;
+    assert.equal(mvThread.range.start.line, 7);
+    sdk.script = {};
+
     // Two at a time; the window closing stops both
     sdk.script = { hang: true };
     const h1 = await edit('h1.py', 'c = 1\n', 'c = 2\n'), h2 = await edit('h2.py', 'd = 1\n', 'd = 2\n'), h3 = await edit('h3.py', 'f = 1\n', 'f = 2\n');

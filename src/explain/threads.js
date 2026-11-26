@@ -79,8 +79,15 @@ class ExplainThreads {
   close(key) { this.drop(key, true); }
 
   // The change behind these threads was decided: hide them, but let a run finish so its answer is kept.
-  retain(keys) {
-    for (const key of [...this.items.keys()]) if (!keys.has(key)) this.drop(key, false);
+  // Surviving threads follow the change if surrounding edits shifted its lines.
+  retain(active) {
+    for (const key of [...this.items.keys()]) {
+      const loc = active.get(key);
+      if (!loc) { this.drop(key, false); continue; }
+      const item = this.items.get(key);
+      if (loc.range) { item.thread.range = loc.range; item.meta.range = loc.range; }
+      if (loc.uri) item.meta.uri = loc.uri;
+    }
   }
 
   dispose() {

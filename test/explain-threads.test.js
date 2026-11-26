@@ -31,15 +31,19 @@ test('show keeps the prompt for Copy and moves a thread to new lines', () => {
   assert.equal(t.meta('k').prompt, 'P');
 });
 
-test('closing a loading thread aborts the run; retain drops stale threads without stopping their runs', () => {
+test('closing a loading thread aborts the run; retain drops stale threads without stopping their runs and updates surviving ranges', () => {
   const fake = fakeComments(); const t = new ExplainThreads(fake); let aborted = 0;
   t.show('a', uri, range, view('loading', 'x')); t.setAbort('a', () => aborted++);
   t.show('b', uri, range, view('ready', 'x'));
   t.show('c', uri, range, view('loading', 'x')); t.setAbort('c', () => aborted++);
   t.close('a'); assert.equal(aborted, 1); assert.equal(fake.created[0].disposed, true); assert.equal(t.meta('a'), undefined);
-  t.retain(new Set());
-  assert.equal(t.meta('b'), undefined); assert.equal(t.meta('c'), undefined); assert.equal(fake.created[2].disposed, true);
+  const moved = { start: { line: 7 }, end: { line: 8 } };
+  t.retain(new Map([['b', { uri, range: moved }]]));
+  assert.equal(t.meta('b').range, moved); assert.equal(fake.created[1].range, moved);
+  assert.equal(t.meta('c'), undefined); assert.equal(fake.created[2].disposed, true);
   assert.equal(aborted, 1);
+  t.retain(new Map());
+  assert.equal(t.meta('b'), undefined);
 });
 
 test('dispose aborts every run still loading', () => {
