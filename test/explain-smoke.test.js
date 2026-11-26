@@ -252,6 +252,20 @@ test('Why? explains a change inline through the Cursor SDK, with consent, cache,
     assert.equal(mvThread.range.start.line, 7);
     sdk.script = {};
 
+    // Failing cache write still displays the answer thread
+    const cacheTmp = `${(await r.cache()).file}.tmp`;
+    fs.mkdirSync(cacheTmp, { recursive: true });
+    try {
+      sdk.script = { result: { status: 'finished', result: '### What changed\nShown even if save fails.' } };
+      const cf = await edit('cf.py', 'k = 1\n', 'k = 2\n');
+      await cmds['agentReview.explainChange'](cf.uri, cf.key);
+      assert.equal(h.lastThread().contextValue, 'agentReview.explain.ready');
+      assert.match(h.lastThread().comments[0].body.value, /Shown even if save fails/);
+    } finally {
+      fs.rmSync(cacheTmp, { recursive: true, force: true });
+      sdk.script = {};
+    }
+
     // Two at a time; the window closing stops both
     sdk.script = { hang: true };
     const h1 = await edit('h1.py', 'c = 1\n', 'c = 2\n'), h2 = await edit('h2.py', 'd = 1\n', 'd = 2\n'), h3 = await edit('h3.py', 'f = 1\n', 'f = 2\n');

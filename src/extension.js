@@ -1001,10 +1001,10 @@ class Review {
         selection: choice.selection, signal: ac.signal, onText: loading,
       });
       const by = out.model && out.model.id && out.model.id !== choice.selection.id ? `Cursor (${out.model.id})` : label;
-      await (await this.cache()).set(ck, { markdown: out.text, provider: by });
       const now = this.hunkByThreadKey(tk);
-      if (!now) { vscode.window.setStatusBarMessage('That change was decided before the answer arrived. The answer is saved.', 5000); return; }
-      this.showAnswer(tk, now.f.uri, this.explainRange(now.h), out.text, by, prompt, ck);
+      if (!now) vscode.window.setStatusBarMessage('That change was decided before the answer arrived. The answer is saved.', 5000);
+      else this.showAnswer(tk, now.f.uri, this.explainRange(now.h), out.text, by, prompt, ck);
+      await (await this.cache()).set(ck, { markdown: out.text, provider: by }).catch(e => this.log(e));
     } catch (e) {
       if (ac.signal.aborted && !timedOut) return; // closed by the person, or the window is closing
       const msg = sanitizeExplanation(timedOut ? `Cursor took longer than ${secs} s.` : (e && e.message) || 'Cursor could not answer.');
@@ -1040,9 +1040,9 @@ class Review {
     if (!text.trim() || (meta.prompt && text.trim() === meta.prompt.trim())) return vscode.window.setStatusBarMessage("Copy your agent's answer first", 3000);
     const markdown = sanitizeExplanation(text).trim();
     const ck = meta.cacheKey || meta.key;
-    await (await this.cache()).set(ck, { markdown, provider: 'pasted' });
     const now = this.hunkByThreadKey(meta.key);
     this.showAnswer(meta.key, now ? now.f.uri : meta.uri, now ? this.explainRange(now.h) : meta.range, markdown, 'pasted', meta.prompt, ck);
+    await (await this.cache()).set(ck, { markdown, provider: 'pasted' }).catch(e => this.log(e));
   }
   explainClose(thread) {
     const meta = thread && this.threads.meta(thread);

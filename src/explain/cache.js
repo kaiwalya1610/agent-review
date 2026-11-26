@@ -27,7 +27,7 @@ class ExplainCache {
   }
   save() {
     const text = JSON.stringify({ entries: [...this.map] });
-    this.chain = this.chain.then(async () => {
+    this.chain = this.chain.catch(() => {}).then(async () => {
       await fs.mkdir(path.dirname(this.file), { recursive: true, mode: 0o700 });
       await fs.writeFile(`${this.file}.tmp`, text, { mode: 0o600 });
       await fs.rename(`${this.file}.tmp`, this.file);

@@ -31,3 +31,14 @@ test('cache survives a missing or corrupt file', async () => {
   const c = new ExplainCache(file); await c.load(); assert.equal(c.get('x'), undefined);
   const m = new ExplainCache(path.join(tmp(), 'none', 'explanations.json')); await m.load(); assert.equal(m.get('x'), undefined);
 });
+
+test('a failed write does not break later writes', async () => {
+  const file = path.join(tmp(), 'explanations.json');
+  const c = new ExplainCache(file); await c.load();
+  fs.mkdirSync(`${file}.tmp`, { recursive: true });
+  await assert.rejects(c.set('a', { markdown: '1', provider: 'cursor' }));
+  fs.rmdirSync(`${file}.tmp`);
+  await c.set('b', { markdown: '2', provider: 'cursor' });
+  const d = new ExplainCache(file); await d.load();
+  assert.equal(d.get('b').markdown, '2');
+});
