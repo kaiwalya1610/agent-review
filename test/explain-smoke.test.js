@@ -115,6 +115,7 @@ test('Why? explains a change inline through the Cursor SDK, with consent, cache,
     assert.equal(o.local.cwd, root); assert.equal(o.local.store.dir, path.join(`${root}-store`, 'cursor-agents'));
     assert.match(sdk.sent[0], /return b - a/);
     assert.equal(h.ws.get('agentReview.explain.consent.cursor'), true);
+    assert.ok(h.shown.some(x => /can read any file your account can read on this computer/.test(x) && !/read-only in this folder/.test(x)));
     assert.deepEqual(fs.readdirSync(root).sort(), filesBefore); await r.refresh(); assert.equal(r.summary.length, pendingBefore);
     h.consentReply = undefined;
     await cmds['agentReview.explainChange'](m.uri, m.key); // cached: no consent, no second run

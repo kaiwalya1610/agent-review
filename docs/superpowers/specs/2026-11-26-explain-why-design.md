@@ -69,6 +69,12 @@ which includes native binaries for each platform. The build here targets macOS a
 
 The consent text says "can only read files in this folder" only if the read check passes.
 
+**Checked live on 2026-11-26:**
+- **Writes:** none. No project file changed, and git status, refs and stash were the same afterwards.
+- **Answer:** all four sections, about 21 s, streamed as it was written.
+- **Reads outside the project:** the read check **failed**. The read tool quoted a file one folder above the project, and the sandbox doesn't limit reads.
+- **Decision (yours):** keep the read tools and warn. The consent question says the agent can read any file your account can read on this computer, and that what it reads goes to Cursor.
+
 The CLI agents below were checked and work, but this build doesn't use them. They can come back later as
 providers behind the same interface.
 

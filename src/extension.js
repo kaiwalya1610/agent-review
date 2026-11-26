@@ -937,7 +937,7 @@ class Review {
     const consentKey = 'agentReview.explain.consent.cursor', ws = this.context.workspaceState;
     if (!(ws && ws.get(consentKey))) {
       const pick = await vscode.window.showInformationMessage(
-        `Why? sends this change and up to ${this.cfg('explain.contextLines', 30)} nearby lines of ${path.basename(t.uri.fsPath)} to Cursor (${this.wantedModel().name}). The agent runs read-only in this folder and may read other files to understand the change.`,
+        `Why? sends this change and up to ${this.cfg('explain.contextLines', 30)} nearby lines of ${path.basename(t.uri.fsPath)} to Cursor (${this.wantedModel().name}). The agent cannot change files, but it can read any file your account can read on this computer, inside or outside this folder, and anything it reads goes to Cursor too.`,
         { modal: true }, 'Allow in this workspace', 'Copy prompt instead');
       if (pick === 'Copy prompt instead') return this.explainByPaste(k, t.uri, range, prompt);
       if (pick !== 'Allow in this workspace') return;

@@ -33,7 +33,7 @@ Anything written to disk outside the editor counts as an agent change. Edits sav
 **Where to click:** the **Why?** CodeLens above a change, the **Why?** link in its hover, **Explain This Change (Why?)** in the right-click menu, or **Why** on a change in the sidebar (`w` for the selected file's first change).
 
 **How it answers:** through the [Cursor SDK](https://cursor.com/docs/sdk/typescript).
-- **Fresh agent each time:** each answer comes from a new local agent running in plan mode, with only the read, grep, glob and ls tools, the sandbox on, and the project folder as its working folder. It can read nearby files to understand the change and has no tools that write.
+- **Fresh agent each time:** each answer comes from a new local agent running in plan mode, with only the read, grep, glob and ls tools, the sandbox on, and the project folder as its working folder. It has no tools that write. Its read tools are **not** confined to the project: a live check on 2026-11-26 showed it reading a file outside the project folder. Anything it reads is sent to Cursor, and the consent question says so.
 - **Where its records go:** the agent's records are kept in this extension's workspace storage, not in your project.
 - **The answer is a guess, and labelled so:** the block is titled "Likely why · inferred by Cursor (…)". The prompt makes the agent write "Unclear from the code" rather than invent a reason.
 
