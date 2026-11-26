@@ -22,7 +22,7 @@ Cursor Walkthrough (phase 3), agent reasons, reject with note (phase 4), auto-ac
 ## Must not happen
 
 - Nothing is accepted without your click, except files you chose to ignore.
-- No file outside the project is written. No file contents leave this machine.
+- No file outside the project is written. No file contents leave this machine. (Phase 4 makes one exception, for Why? explanations: see `2026-11-26-explain-why-design.md`.)
 - No new Cursor windows are opened for testing.
 
 ## Approaches

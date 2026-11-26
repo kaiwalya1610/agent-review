@@ -1,7 +1,9 @@
 .DS_Store
 .git/**
 .gitignore
+.superpowers/**
+.vscode-test/**
 docs/**
 test/**
 *.vsix
-node_modules/**
+node_modules/.package-lock.json
