@@ -206,6 +206,20 @@ test('Why? explains a change inline through the Cursor SDK, with consent, cache,
     await cmds['agentReview.explainChange'](e.uri);
     assert.ok(h.statuses.includes('Why? works on added or changed lines'));
 
+    // Close a running thread, then Why? again -> starts a new agent
+    sdk.script = { hang: true };
+    const cr = await edit('cr.py', 'r = 1\n', 'r = 2\n');
+    const createdBefore = sdk.created.length;
+    const pFirst = cmds['agentReview.explainChange'](cr.uri, cr.key);
+    await new Promise(f => setTimeout(f, 20));
+    cmds['agentReview.explainClose'](h.lastThread());
+    const pSecond = cmds['agentReview.explainChange'](cr.uri, cr.key);
+    await new Promise(f => setTimeout(f, 20));
+    assert.equal(sdk.created.length, createdBefore + 2);
+    cmds['agentReview.explainClose'](h.lastThread());
+    await Promise.all([pFirst, pSecond]);
+    sdk.script = {};
+
     // Two at a time; the window closing stops both
     sdk.script = { hang: true };
     const h1 = await edit('h1.py', 'c = 1\n', 'c = 2\n'), h2 = await edit('h2.py', 'd = 1\n', 'd = 2\n'), h3 = await edit('h3.py', 'f = 1\n', 'f = 2\n');

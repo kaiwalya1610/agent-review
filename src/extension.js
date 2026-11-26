@@ -959,7 +959,9 @@ class Review {
     }
     if (this.inflight.has(k)) return this.inflight.get(k);
     if (this.inflight.size >= 2) return vscode.window.setStatusBarMessage('Two explanations are already running', 3000);
-    const p = this.runExplain(sdk, k, t.uri, range, prompt, t.m.root).finally(() => this.inflight.delete(k));
+    const p = this.runExplain(sdk, k, t.uri, range, prompt, t.m.root).finally(() => {
+      if (this.inflight.get(k) === p) this.inflight.delete(k);
+    });
     this.inflight.set(k, p);
     return p;
   }
@@ -1029,7 +1031,10 @@ class Review {
   }
   explainClose(thread) {
     const meta = thread && this.threads.meta(thread);
-    if (meta) this.threads.close(meta.key);
+    if (meta) {
+      this.inflight.delete(meta.key);
+      this.threads.close(meta.key);
+    }
   }
   async signIn() {
     const sdk = this.loadCursor();
