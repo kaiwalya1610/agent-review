@@ -80,27 +80,52 @@
       {
         "id": "agentReview.acceptBackground",
         "description": "Background of the inline Accept hint.",
-        "defaults": { "dark": "#238636", "light": "#1f883d", "highContrast": "#238636", "highContrastLight": "#1f883d" }
+        "defaults": {
+          "dark": "#238636",
+          "light": "#1f883d",
+          "highContrast": "#238636",
+          "highContrastLight": "#1f883d"
+        }
       },
       {
         "id": "agentReview.acceptForeground",
         "description": "Text of the inline Accept hint.",
-        "defaults": { "dark": "#ffffff", "light": "#ffffff", "highContrast": "#ffffff", "highContrastLight": "#ffffff" }
+        "defaults": {
+          "dark": "#ffffff",
+          "light": "#ffffff",
+          "highContrast": "#ffffff",
+          "highContrastLight": "#ffffff"
+        }
       },
       {
         "id": "agentReview.rejectBackground",
         "description": "Background of the inline Reject hint.",
-        "defaults": { "dark": "#da3633", "light": "#cf222e", "highContrast": "#da3633", "highContrastLight": "#cf222e" }
+        "defaults": {
+          "dark": "#da3633",
+          "light": "#cf222e",
+          "highContrast": "#da3633",
+          "highContrastLight": "#cf222e"
+        }
       },
       {
         "id": "agentReview.rejectForeground",
         "description": "Text of the inline Reject hint.",
-        "defaults": { "dark": "#ffffff", "light": "#ffffff", "highContrast": "#ffffff", "highContrastLight": "#ffffff" }
+        "defaults": {
+          "dark": "#ffffff",
+          "light": "#ffffff",
+          "highContrast": "#ffffff",
+          "highContrastLight": "#ffffff"
+        }
       },
       {
         "id": "agentReview.focusedChangeBorder",
         "description": "Left edge marking the change under the cursor.",
-        "defaults": { "dark": "#4daafc", "light": "#0969da", "highContrast": "#f38518", "highContrastLight": "#0f4a85" }
+        "defaults": {
+          "dark": "#4daafc",
+          "light": "#0969da",
+          "highContrast": "#f38518",
+          "highContrastLight": "#0f4a85"
+        }
       }
     ],
     "configurationDefaults": {
@@ -397,5 +422,8 @@
         }
       ]
     }
+  },
+  "dependencies": {
+    "@cursor/sdk": "1.5.2"
   }
 }
