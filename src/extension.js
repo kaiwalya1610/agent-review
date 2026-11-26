@@ -7,7 +7,7 @@ const { flags, riskReport, categorize, groups, formatFeedbackPrompt, SEVERITY_OR
 const { annotateHunks } = require('./symbols');
 const { Sidebar } = require('./sidebar');
 const { buildExplainPrompt, contextAround, sanitizeExplanation, explainKey } = require('./explain/prompt');
-const { DEFAULT_MODEL, resolveModel, runCursor, loadSdk } = require('./explain/cursor');
+const { DEFAULT_MODEL, resolveModel, abortable, runCursor, loadSdk } = require('./explain/cursor');
 const { ExplainCache } = require('./explain/cache');
 const { ExplainThreads } = require('./explain/threads');
 
@@ -884,10 +884,10 @@ class Review {
       fast: this.cfg('explain.fast', DEFAULT_MODEL.fast) !== false,
     };
   }
-  async modelFor(sdk) {
+  async modelFor(sdk, signal) {
     const wanted = this.wantedModel(), sig = JSON.stringify(wanted);
     if (this.modelChoice && this.modelChoice.sig === sig) return this.modelChoice.choice;
-    const choice = resolveModel(await sdk.Cursor.models.list(), wanted);
+    const choice = resolveModel(await abortable(sdk.Cursor.models.list(), signal), wanted);
     this.modelChoice = { sig, choice };
     return choice;
   }
@@ -977,7 +977,7 @@ class Review {
     this.threads.show(k, uri, range, { state: 'loading', title: 'Asking Cursor…', markdown: '$(loading~spin) Asking Cursor…', author: 'Cursor', prompt });
     this.threads.setAbort(k, () => ac.abort());
     try {
-      const choice = await this.modelFor(sdk);
+      const choice = await this.modelFor(sdk, ac.signal);
       label = `Cursor (${choice.label})`;
       loading(`$(loading~spin) Asking ${label}…`);
       const out = await runCursor(sdk, {

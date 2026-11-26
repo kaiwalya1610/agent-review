@@ -14,20 +14,37 @@ function fakeSdk(script = {}) {
   sdk.JsonlLocalAgentStore = class { constructor(dir) { this.dir = dir; } };
   sdk.Cursor = {
     auth: { status: async () => sdk.auth, login: async () => { sdk.logins++; sdk.auth = { status: 'logged-in' }; return { apiKey: 'test' }; } },
-    models: { list: async () => catalog },
+    models: {
+      list: async () => {
+        if (sdk.script.hangModels === true) return new Promise(() => {});
+        if (sdk.script.hangModels) await sdk.script.hangModels;
+        return catalog;
+      },
+    },
   };
   sdk.Agent = {
     disposeLocalStores: async () => { sdk.disposed++; },
     create: async opts => {
       if (sdk.script.createError) throw new Error(sdk.script.createError);
+      if (sdk.script.hangCreate === true) return new Promise(() => {});
+      if (sdk.script.hangCreate) await sdk.script.hangCreate;
       sdk.created.push(opts);
       return {
         async send(prompt, o = {}) {
+          if (sdk.script.hangSend === true) return new Promise(() => {});
+          if (sdk.script.hangSend) await sdk.script.hangSend;
           sdk.sent.push(prompt);
           const { deltas = [], result = { status: 'finished', result: 'ok' }, hang = false, delay = 0 } = sdk.script;
           let done;
           const finished = new Promise(r => { done = r; });
-          const run = { wait: () => finished, cancel: async () => { sdk.cancelled++; done({ status: 'cancelled' }); } };
+          const run = {
+            wait: () => finished,
+            cancel: async () => {
+              sdk.cancelled++;
+              if (sdk.script.cancelDelay) await sleep(sdk.script.cancelDelay);
+              done({ status: 'cancelled' });
+            },
+          };
           (async () => {
             for (const text of deltas) if (o.onDelta) await o.onDelta({ update: { type: 'text-delta', text } });
             if (delay) await sleep(delay);

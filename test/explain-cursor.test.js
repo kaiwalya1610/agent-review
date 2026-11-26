@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test'), assert = require('node:assert');
-const { DEFAULT_MODEL, READ_TOOLS, resolveModel, runCursor, loadSdk } = require('../src/explain/cursor');
-const { fakeSdk, catalog } = require('./helpers/fake-cursor');
+const { DEFAULT_MODEL, READ_TOOLS, resolveModel, abortable, runCursor, loadSdk } = require('../src/explain/cursor');
+const { fakeSdk, catalog, sleep } = require('./helpers/fake-cursor');
 
 const opts = extra => ({ prompt: 'P', cwd: '/p', storeDir: '/s', selection: { id: 'grok-4.7', params: [] }, ...extra });
 
@@ -64,6 +64,47 @@ test('abort cancels the run and reports Stopped', async () => {
   const early = new AbortController(); early.abort(); const s2 = fakeSdk();
   await assert.rejects(runCursor(s2, opts({ signal: early.signal })), /Stopped/);
   assert.equal(s2.created.length, 0);
+});
+
+test('abortable rejects on abort and runCursor cleans up stalled create, send, and slow cancel', async () => {
+  const ac = new AbortController();
+  const ap = abortable(new Promise(() => {}), ac.signal);
+  setTimeout(() => ac.abort(), 10);
+  await assert.rejects(ap, /Stopped\./);
+
+  // Abort while Agent.create is pending -> closes the agent when it arrives
+  let releaseCreate;
+  const s1 = fakeSdk({ hangCreate: new Promise(r => { releaseCreate = r; }) });
+  const c1 = new AbortController();
+  const p1 = runCursor(s1, opts({ signal: c1.signal }));
+  setTimeout(() => c1.abort(), 15);
+  await assert.rejects(p1, /Stopped\./);
+  releaseCreate();
+  await sleep(10);
+  assert.equal(s1.closed, 1);
+
+  // Abort while agent.send is pending -> cancels the run and closes the agent when send resolves
+  let releaseSend;
+  const s2 = fakeSdk({ hangSend: new Promise(r => { releaseSend = r; }) });
+  const c2 = new AbortController();
+  const p2 = runCursor(s2, opts({ signal: c2.signal }));
+  setTimeout(() => c2.abort(), 15);
+  await assert.rejects(p2, /Stopped\./);
+  releaseSend();
+  await sleep(10);
+  assert.equal(s2.cancelled, 1);
+  assert.equal(s2.closed, 1);
+
+  // Abort while run.wait hangs and run.cancel itself is slow -> rejects immediately
+  const s3 = fakeSdk({ hang: true, cancelDelay: 500 });
+  const c3 = new AbortController();
+  const t0 = Date.now();
+  const p3 = runCursor(s3, opts({ signal: c3.signal }));
+  setTimeout(() => c3.abort(), 15);
+  await assert.rejects(p3, /Stopped\./);
+  assert.ok(Date.now() - t0 < 250);
+  assert.equal(s3.cancelled, 1);
+  assert.equal(s3.closed, 1);
 });
 
 test('errors and empty answers fail with their message', async () => {

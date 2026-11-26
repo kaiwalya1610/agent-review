@@ -68,18 +68,40 @@ function loadSdk(requireFn = require) {
 
 const stopped = () => new Error('Stopped.');
 
+function abortable(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    Promise.resolve(promise).catch(() => {});
+    return Promise.reject(stopped());
+  }
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(stopped());
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  return Promise.race([promise, aborted]).finally(() => signal.removeEventListener('abort', onAbort));
+}
+
 // One explanation: a fresh read-only agent, closed afterwards.
 async function runCursor(sdk, { prompt, cwd, storeDir, selection, signal, onText }) {
   if (signal && signal.aborted) throw stopped();
-  const agent = await sdk.Agent.create({
+  const createP = sdk.Agent.create({
     model: selection,
     mode: 'plan',
     tools: [...READ_TOOLS],
     local: { cwd, sandboxOptions: { enabled: true }, store: new sdk.JsonlLocalAgentStore(storeDir) },
   });
+  let agent;
+  try {
+    agent = await abortable(createP, signal);
+  } catch (e) {
+    Promise.resolve(createP).then(a => { try { a.close(); } catch { /* already closed */ } }, () => {});
+    throw e;
+  }
   let run, sofar = '', last = 0, cancelled = false;
   const cancel = () => { if (run && !cancelled) { cancelled = true; run.cancel().catch(() => {}); } };
   try {
+    if (signal && signal.aborted) throw stopped();
     const show = force => {
       if (!onText) return;
       const now = Date.now();
@@ -87,18 +109,24 @@ async function runCursor(sdk, { prompt, cwd, storeDir, selection, signal, onText
       last = now;
       onText(sanitizeExplanation(sofar));
     };
-    run = await agent.send(prompt, {
+    const sendP = agent.send(prompt, {
       onDelta: ({ update }) => {
         if (!update || update.type !== 'text-delta' || typeof update.text !== 'string') return;
         sofar += update.text;
         show(false);
       },
     });
-    if (signal) {
-      if (signal.aborted) cancel();
-      else signal.addEventListener('abort', cancel, { once: true });
+    try {
+      run = await abortable(sendP, signal);
+    } catch (e) {
+      Promise.resolve(sendP).then(r => { if (r && typeof r.cancel === 'function') r.cancel().catch(() => {}); }, () => {});
+      throw e;
     }
-    const result = await run.wait();
+    if (signal) {
+      if (signal.aborted) { cancel(); throw stopped(); }
+      signal.addEventListener('abort', cancel, { once: true });
+    }
+    const result = await abortable(run.wait(), signal);
     if (cancelled || result.status === 'cancelled') throw stopped();
     if (result.status === 'error') throw new Error((result.error && result.error.message) || 'Cursor could not answer.');
     const text = sanitizeExplanation(result.result || '').trim();
@@ -112,4 +140,4 @@ async function runCursor(sdk, { prompt, cwd, storeDir, selection, signal, onText
   }
 }
 
-module.exports = { DEFAULT_MODEL, READ_TOOLS, resolveModel, runCursor, loadSdk };
+module.exports = { DEFAULT_MODEL, READ_TOOLS, resolveModel, abortable, runCursor, loadSdk };

@@ -168,7 +168,12 @@ test('Why? explains a change inline through the Cursor SDK, with consent, cache,
     const g = await edit('g.py', 'g = 1\n', 'g = 2\n');
     await cmds['agentReview.explainChange'](g.uri, g.key);
     assert.match(h.lastThread().comments[0].body.value, /took longer than/); assert.ok(sdk.cancelled >= 1);
-    h.settings['explain.timeoutSeconds'] = 120;
+    r.modelChoice = null; sdk.script = { hangModels: true };
+    const gm = await edit('gm.py', 'gm = 1\n', 'gm = 2\n');
+    await cmds['agentReview.explainChange'](gm.uri, gm.key);
+    assert.match(h.lastThread().comments[0].body.value, /took longer than/);
+    assert.equal(r.inflight.size, 0); assert.equal(r.running.size, 0);
+    h.settings['explain.timeoutSeconds'] = 120; sdk.script = {};
 
     // The model the user asked for is missing -> say what exists, run nothing
     h.settings['explain.model'] = 'Grok 9'; sdk.script = {};
