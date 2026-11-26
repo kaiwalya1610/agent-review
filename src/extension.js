@@ -1292,6 +1292,7 @@ class Review {
             removed: h.removed,
             preview: h.preview,
             risks: h.risks,
+            explained: !!(this.explainCache && this.explainCache.get(h.explainKey)),
           })),
           active: !!active && active.fsPath === f.uri.fsPath,
         })),
@@ -1323,6 +1324,12 @@ class Review {
         if (!f) return;
         const h = f.hunks[msg.index];
         return h && this.rejectWithNote(f.uri, h.key);
+      }
+      case 'explainHunk': {
+        const h = f && f.hunks[msg.index];
+        if (!h) return;
+        await this.open(f.uri, new Range(h.lineStart, 0, h.lineStart, 0));
+        return this.explainChange(f.uri, h.key);
       }
       case 'accept': return f && this.file('accept', f.uri);
       case 'reject': return f && this.file('reject', f.uri);
@@ -1472,6 +1479,8 @@ async function activate(context) {
   );
   for (const f of [...w.workspaceFolders || []].sort((a, b) => a.uri.fsPath.length - b.uri.fsPath.length)) await safe(() => r.addFolder(f))();
   await r.refresh();
+  // Saved Why? answers mark their changes in the review list from the start.
+  r.cache().then(() => r.sidebar.update(), e => r.log(e));
   return r;
 }
 

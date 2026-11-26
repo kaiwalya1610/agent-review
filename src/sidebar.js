@@ -254,6 +254,11 @@ function client() {
           const hr = el('span', `tag risk-${h.risks[0].level}`, ` ${h.risks[0].label}`);
           topLine.append(' ', hr);
         }
+        if (h.explained) {
+          const mark = el('span', 'tag', '✦');
+          mark.title = 'Has a saved Why? answer';
+          topLine.append(' ', mark);
+        }
         hb.append(topLine);
         if (h.preview) hb.append(el('span', 'hprev mono', h.preview));
         hrow.append(
@@ -261,6 +266,7 @@ function client() {
           btn('✓', 'act yes', 'acceptHunk', f.id, `Accept hunk at ${loc}`, { index: h.index }),
           btn('✗', 'act no', 'rejectHunk', f.id, `Reject hunk at ${loc}`, { index: h.index }),
           btn('Note', 'act small', 'rejectHunkNote', f.id, `Reject hunk at ${loc} with note`, { index: h.index }),
+          btn('Why', 'act small', 'explainHunk', f.id, `Ask Cursor why the change at ${loc} was made`, { index: h.index }),
         );
         list.append(hrow);
       }
@@ -382,6 +388,7 @@ function client() {
           ['Enter', 'Open inline diff'],
           ['Right / Left', 'Expand or collapse hunks'],
           ['a / x / n', 'Accept, Reject, Reject with note'],
+          ['w', 'Why? (explain the first change)'],
           ['d', 'Defer file for later'],
           ['u / r', 'Undo / Redo'],
           ['Alt+Enter', 'Accept hunk or selected lines in editor'],
@@ -568,6 +575,7 @@ function client() {
         case 'a': if (cur) api.postMessage({ type: 'accept', id: cur.id }); return;
         case 'x': if (cur) api.postMessage({ type: 'reject', id: cur.id }); return;
         case 'n': if (cur) api.postMessage({ type: 'rejectNote', id: cur.id }); return;
+        case 'w': if (cur) api.postMessage({ type: 'explainHunk', id: cur.id, index: 0 }); return;
         case 'd': if (cur) api.postMessage({ type: 'defer', id: cur.id }); return;
         case 'u': api.postMessage({ type: 'undo' }); return;
         case 'r': api.postMessage({ type: 'redo' }); return;

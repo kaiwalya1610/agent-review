@@ -122,6 +122,17 @@ test('Why? explains a change inline through the Cursor SDK, with consent, cache,
     await cmds['agentReview.explainRegenerate'](th); assert.equal(sdk.created.length, 2);
     await cmds['agentReview.explainClose'](th); assert.equal(th.disposed, true);
 
+    // From the sidebar: Why on a hunk reopens the saved answer, and the list marks it
+    const mId = r.summary.find(f => f.path === 'm.py').id;
+    const threadsBefore = vs.created.length;
+    await r.act({ type: 'explainHunk', id: mId, index: 0 });
+    assert.equal(vs.created.length, threadsBefore + 1);
+    assert.equal(h.lastThread().contextValue, 'agentReview.explain.ready'); assert.equal(sdk.created.length, 2);
+    const mState = r.state().groups.flatMap(g => g.files).find(f => f.path === 'm.py');
+    assert.equal(mState.hunks[0].explained, true);
+    assert.equal(r.state().groups.flatMap(g => g.files).find(f => f.path === 'a.py').hunks[0].explained, true);
+    await r.act({ type: 'explainHunk', id: 'made up', index: 0 }); await r.act({ type: 'explainHunk', id: mId, index: 9 });
+
     // A change that looks like a secret asks every time; declining sends nothing
     const s = await edit('s.py', 'x = 1\n', 'x = 1\napi_key = "abc"\n');
     await cmds['agentReview.explainChange'](s.uri, s.key);

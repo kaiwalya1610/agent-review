@@ -27,6 +27,18 @@ test('empty state, notices, and focus stays put on redraw', () => {
   const p = page(); p.draw(state({ groups: [], canUndo: false, notices: ['x: over 1 MB'] })); assert.match(p.root.textContent, /No agent changes/); assert.match(p.root.textContent, /over 1 MB/);
   p.draw(state()); const b = p.root.all().find(n => n.dataset.key === 'accept|r\0a.py'); p.doc.activeElement = b; p.draw(state()); assert.equal(p.doc.activeElement.dataset.key, 'accept|r\0a.py'); assert.notEqual(p.doc.activeElement, b);
 });
+test('each hunk has a Why button that sends its index, explained hunks are marked, and w is a shortcut', () => {
+  const p = page();
+  const hunk = { index: 0, symbol: 'add', lineStart: 1, lineEnd: 1, added: 1, removed: 1, preview: 'return a + b', risks: [], explained: true };
+  p.draw(state({ groups: [{ time: 1, files: [file({ hunks: [hunk, { ...hunk, index: 1, lineStart: 5, lineEnd: 5, explained: false }] })] }] }));
+  p.click('expand', 'r\0a.py');
+  const why = p.root.all().filter(n => n.dataset.key === 'explainHunk|r\0a.py');
+  assert.equal(why.length, 2); assert.equal(why[0].textContent, 'Why');
+  why[1].onclick();
+  assert.deepEqual(p.sent.at(-1), { type: 'explainHunk', id: 'r\0a.py', index: 1 });
+  assert.equal(p.root.textContent.split('✦').length - 1, 1);
+  assert.match(String(client), /case 'w': if \(cur\) api\.postMessage\(\{ type: 'explainHunk', id: cur\.id, index: 0 \}\)/);
+});
 test('the page is locked down', () => {
   const v = { webview: { onDidReceiveMessage() {} }, onDidDispose() {}, onDidChangeVisibility() {} }; new Sidebar({ summary: [] }).resolveWebviewView(v);
   assert.match(v.webview.html, /default-src 'none'; style-src 'nonce-[0-9a-f]{32}'; script-src 'nonce-[0-9a-f]{32}'"/); assert.deepEqual(v.webview.options.localResourceRoots, []); assert.ok(!/https?:/.test(v.webview.html));
