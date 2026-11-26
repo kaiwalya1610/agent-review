@@ -254,11 +254,6 @@ function client() {
           const hr = el('span', `tag risk-${h.risks[0].level}`, ` ${h.risks[0].label}`);
           topLine.append(' ', hr);
         }
-        if (h.explained) {
-          const mark = el('span', 'tag', '✦');
-          mark.title = 'Has a saved Why? answer';
-          topLine.append(' ', mark);
-        }
         hb.append(topLine);
         if (h.preview) hb.append(el('span', 'hprev mono', h.preview));
         hrow.append(
@@ -266,7 +261,7 @@ function client() {
           btn('✓', 'act yes', 'acceptHunk', f.id, `Accept hunk at ${loc}`, { index: h.index }),
           btn('✗', 'act no', 'rejectHunk', f.id, `Reject hunk at ${loc}`, { index: h.index }),
           btn('Note', 'act small', 'rejectHunkNote', f.id, `Reject hunk at ${loc} with note`, { index: h.index }),
-          btn('Why', 'act small', 'explainHunk', f.id, `Ask Cursor why the change at ${loc} was made`, { index: h.index }),
+          btn('Why', 'act small', 'explainHunk', f.id, `Ask in chat why the change at ${loc} was made`, { index: h.index }),
         );
         list.append(hrow);
       }

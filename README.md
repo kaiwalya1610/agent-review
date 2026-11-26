@@ -7,7 +7,7 @@ Accept or reject changes made by any coding agent (Claude Code, Antigravity, Cod
 - **Granular Inline Control:** Accept or reject a whole file, a single hunk, or just the lines you select (`Alt+Enter` / `Alt+Shift+Enter`). Works on added (green) and removed (red) lines, as well as newly created and deleted files.
 - **Full Undo & Redo:** SHA-backed undo and redo history (up to 150 steps across reloads), ordered chronologically across your main repo, nested repos, and git worktrees, with selective per-decision undo in the sidebar.
 - **Symbol & Tiered Risk Insights:** Expand any file in the sidebar to see its enclosing functions, classes, or headings, proportional diff size, edit churn, git commit badges, and tiered risk flags (`HIGH` security/destructive, `MED` deps/schema/large rewrites, and hygiene leftovers).
-- **Why? Explanations:** Click **Why?** on any change (CodeLens, hover, right-click, or the sidebar's **Why** button / `w`) and a read-only Cursor agent (Grok 4.7, high effort, fast mode by default) explains it under the change: what changed, the likely reason, a worked example with made-up data, and what to watch for. The answer streams into an inline block rendered as Markdown.
+- **Why? Explanations:** Click **Why?** on any change (CodeLens, hover, right-click, or the sidebar's **Why** button / `w`) to open Cursor's chat pane (`Cmd+L`) prefilled with a structured prompt and the change's code + context. Press Enter to ask whatever model you have selected there — no separate sign-in or background API calls.
 - **Close the Loop with Your Agent:** Use **Reject with Note** on any hunk or file, then click **Copy prompt for agent** to get a clean Markdown summary with exact file paths, line ranges, symbols, and reasons to paste straight into Claude Code or Antigravity.
 - **Clear Inline Actions:** The change under your cursor gets a coloured edge plus green **Accept** and red **Reject** hints with their shortcuts; hover it for clickable coloured buttons. CodeLens actions carry icons and shortcut hints. Colours are themeable (`agentReview.acceptBackground`, `agentReview.rejectBackground`, `agentReview.focusedChangeBorder`, …) and the hints can be turned off with `agentReview.showActionHints`.
 - **Fast Review Flow:** Sticky segmented progress bar (accepted vs rejected), live agent-writing banner, search and category/risk filter pills, Timeline vs Folder Tree view, batch/folder accept and reject, Defer/Pin for later, keyboard flow mode (`j`/`k`, `a`/`x`/`n`/`d`, `u`/`r`, `/`, `?`), and a Review Complete recap card.
@@ -32,32 +32,24 @@ Anything written to disk outside the editor counts as an agent change. Edits sav
 
 **Where to click:** the **Why?** CodeLens above a change, the **Why?** link in its hover, **Explain This Change (Why?)** in the right-click menu, or **Why** on a change in the sidebar (`w` for the selected file's first change).
 
-**How it answers:** through the [Cursor SDK](https://cursor.com/docs/sdk/typescript).
-- **Fresh agent each time:** each answer comes from a new local agent running in plan mode, with only the read, grep, glob and ls tools, the sandbox on, and the project folder as its working folder. It has no tools that write. Its read tools are **not** confined to the project: a live check on 2026-11-26 showed it reading a file outside the project folder. Anything it reads is sent to Cursor, and the consent question says so.
-- **Where its records go:** the agent's records are kept in this extension's workspace storage, not in your project.
-- **The answer is a guess, and labelled so:** the block is titled "Likely why · inferred by Cursor (…)". The prompt makes the agent write "Unclear from the code" rather than invent a reason.
+**How it works:** clicking **Why?** opens Cursor's native chat pane (`workbench.action.chat.open` / `Cmd+L`) with a structured prompt and the change prefilled (without auto-submitting, so you can review or edit before pressing Enter). If the chat command is unavailable (for example in plain VS Code), it copies the prompt to your clipboard so you can paste it into any agent chat.
 
-**Before you start:** run **Inline Accept: Sign in to Cursor for Why?** once. It opens a browser sign-in and stores a key in `~/.cursor/sdk/auth.json`. A `CURSOR_API_KEY` environment variable also works.
+**Default prompt asks the agent to cover:**
+1. Why this specific function/code is here
+2. What it does in plain language
+3. Its role in the overall changes (including other changed files in the review)
+4. A step-by-step dry run with a tiny example
+5. Flowcharts or diagrams when helpful
+6. Edge cases or risks to watch out for
 
 **Settings:**
 
 | Setting | Default | What it does |
 |---|---|---|
-| `agentReview.explain.provider` | `cursor` | `clipboard` copies the prompt so you can ask any agent and paste its answer back with **Paste answer** |
-| `agentReview.explain.model` | `Grok 4.7` | Matched against Cursor's model list by id, name or alias |
-| `agentReview.explain.effort` | `high` | Reasoning effort. Why? fails and lists the options rather than silently using another one. |
-| `agentReview.explain.fast` | `true` | Fast mode. Why? fails and lists the options if the model doesn't offer it. |
-| `agentReview.explain.timeoutSeconds` | `120` | A run is stopped after this |
-| `agentReview.explain.contextLines` | `30` | Lines around the change sent with it |
+| `agentReview.explain.prompt` | `""` | Custom instructions placed at the top of the Why? prompt; blank uses the built-in prompt |
+| `agentReview.explain.contextLines` | `5` | Lines of code around the change included in the prompt |
 
-**What leaves the machine:** this is the one exception to "nothing is sent anywhere". The change and up to `contextLines` nearby lines go to Cursor, along with whatever files the agent reads in the project.
-- **Consent:** you're asked once per workspace.
-- **Secrets:** a change that looks like it contains a secret asks again every time.
-- **Answers are cleaned:** raw HTML, images, links and `command:` links are removed before showing.
-
-**Saved answers:** they're kept per change, up to 200, in workspace storage with mode `0600`. A change with a saved answer shows ✦ in the sidebar. **Regenerate** asks again, and **Close** stops a run that's still going.
-
-**Platforms:** this build bundles the SDK's macOS arm64 binary only. Other platforms, and SSH remotes (where the extension runs on the remote machine), need a build made with their own `--target`. If the SDK can't load, Why? falls back to copy and paste.
+Zero external runtime dependencies.
 
 ## Development & Packaging
 

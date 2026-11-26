@@ -6,11 +6,7 @@ const { diff, rebase } = require('./diff');
 const { flags, riskReport, categorize, groups, formatFeedbackPrompt, SEVERITY_ORDER } = require('./summary');
 const { annotateHunks } = require('./symbols');
 const { Sidebar } = require('./sidebar');
-const { buildExplainPrompt, contextAround, sanitizeExplanation, explainKey } = require('./explain/prompt');
-const { DEFAULT_MODEL, resolveModel, abortable, runCursor, loadSdk } = require('./explain/cursor');
-const { ExplainCache } = require('./explain/cache');
-const { ExplainThreads } = require('./explain/threads');
-const { detectSecrets } = require('./explain/secrets');
+const { buildExplainPrompt, contextAround } = require('./explain/prompt');
 
 const SCHEME = 'agent-review';
 const { Uri, Range } = vscode;
@@ -85,14 +81,6 @@ class Review {
       after: pill('agentReview.rejectBackground', 'agentReview.rejectForeground', '0 0 0 6px'),
     });
     this.sidebar = new Sidebar(this);
-    // "Why?" explanations
-    this.threads = new ExplainThreads(vscode);
-    this.inflight = new Map();   // threadKey -> promise of a run
-    this.running = new Set();    // AbortControllers of runs still going
-    this.sdkLoader = () => loadSdk();
-    this.sdk = null;
-    this.modelChoice = null;     // { sig, choice }
-    this.explainCache = null;
   }
 
   cfg(key, fallback) {
@@ -321,18 +309,10 @@ class Review {
         const uri = Uri.file(path.join(root, p.path));
         const risk = riskReport(p.path, p.hunks, p.kind, p.totalLines);
         const docSyms = await this.lookupSymbols(uri, `${p.time}:${p.text.length}:${p.changes}`);
-        const seen = new Map();
-        const annotated = annotateHunks(p.hunks, p.text, docSyms, p.kind).map(h => {
-          const ek = explainKey(root, p.path, h.key.oldText, h.key.newText);
-          const n = seen.get(ek) || 0;
-          seen.set(ek, n + 1);
-          return {
-            ...h,
-            risks: (risk.byHunk[h.index] || []).map(r => ({ level: r.level, label: r.label, line: r.line, category: r.category })),
-            explainKey: ek,
-            threadKey: `${ek}#${n}`,
-          };
-        });
+        const annotated = annotateHunks(p.hunks, p.text, docSyms, p.kind).map(h => ({
+          ...h,
+          risks: (risk.byHunk[h.index] || []).map(r => ({ level: r.level, label: r.label, line: r.line, category: r.category })),
+        }));
         all.push({
           ...p,
           hunks: annotated,
@@ -359,7 +339,6 @@ class Review {
     this.knownPending = new Set(all.map(f => f.uri.fsPath));
     if (all.length) this.recapDismissed = false;
     this.summary = all;
-    this.threads.retain(new Map(all.flatMap(f => f.hunks.map(h => [h.threadKey, { uri: f.uri, range: this.explainRange(h) }]))));
     this.decided = all.length ? decided : 0;
     const changes = all.reduce((n, f) => n + f.changes, 0);
     this.total = this.decided + changes;
@@ -480,7 +459,7 @@ class Review {
       out.push(new vscode.CodeLens(r, { title: `$(check) Accept (${KEYS.accept})`, tooltip: 'Keep this change', command: 'agentReview.acceptChange', arguments: [doc.uri, key] }));
       out.push(new vscode.CodeLens(r, { title: `$(close) Reject (${KEYS.reject})`, tooltip: 'Undo this change in the file', command: 'agentReview.rejectChange', arguments: [doc.uri, key] }));
       out.push(new vscode.CodeLens(r, { title: '$(comment) Note', tooltip: 'Reject this change and leave a note for the agent', command: 'agentReview.rejectWithNote', arguments: [doc.uri, key] }));
-      out.push(new vscode.CodeLens(r, { title: '$(sparkle) Why?', tooltip: 'Ask Cursor why this change was made', command: 'agentReview.explainChange', arguments: [doc.uri, key] }));
+      out.push(new vscode.CodeLens(r, { title: '$(sparkle) Why?', tooltip: 'Ask in chat why this change was made', command: 'agentReview.explainChange', arguments: [doc.uri, key] }));
       const hRisks = risk.byHunk[i] || [];
       const riskLabel = hRisks.length ? `  $(warning) ${hRisks.slice(0, 2).map(x => x.label).join(', ')}` : '';
       out.push(new vscode.CodeLens(r, {
@@ -856,221 +835,40 @@ class Review {
   }
 
   // ---- "Why?" explanations ----
-  async cache() {
-    if (!this.explainCache) {
-      const c = new ExplainCache(path.join(this.storage, 'explanations.json'));
-      await c.load();
-      this.explainCache = c;
-    }
-    return this.explainCache;
-  }
-  hunkByThreadKey(key) {
-    for (const f of this.summary) {
-      const h = f.hunks.find(x => x.threadKey === key);
-      if (h) return { f, h };
-    }
-    return null;
-  }
-  explainRange(h) { return new Range(h.lineStart, 0, Math.max(h.lineStart, h.lineEnd), 0); }
   explainContext(t) {
     const h = t.hunk, f = t.fMeta, text = f.text || '';
-    const n = Math.max(0, Number(this.cfg('explain.contextLines', 30)) || 0);
+    const n = Math.max(0, Number(this.cfg('explain.contextLines', 5)) || 0);
     // A pure deletion sits between lines: keep the line after it as context.
     return h.key.newText ? contextAround(text, h.lineStart, h.lineEnd, n) : contextAround(text, h.lineStart, h.lineStart - 1, n);
   }
   explainPrompt(t) {
     const h = t.hunk, f = t.fMeta, ctx = this.explainContext(t);
     return buildExplainPrompt({
+      instructions: this.cfg('explain.prompt', ''),
       path: f.path, symbol: h.symbol, lineStart: h.lineStart, lineEnd: h.lineEnd,
       kind: f.kind === 'created' ? 'created' : 'modified',
       oldText: h.key.oldText, newText: h.key.newText, before: ctx.before, after: ctx.after,
       riskLabels: (h.risks || []).map(x => x.label),
       commit: f.committed ? `${f.committed.hash} ${f.committed.subject || ''}`.trim() : null,
+      otherFiles: this.summary.map(x => x.path).filter(p => p !== f.path).slice(0, 15),
     });
   }
-  wantedModel() {
-    return {
-      name: this.cfg('explain.model', DEFAULT_MODEL.name) || DEFAULT_MODEL.name,
-      effort: this.cfg('explain.effort', DEFAULT_MODEL.effort),
-      fast: this.cfg('explain.fast', DEFAULT_MODEL.fast) !== false,
-    };
-  }
-  async modelFor(sdk, signal) {
-    const wanted = this.wantedModel(), sig = JSON.stringify(wanted);
-    if (this.modelChoice && this.modelChoice.sig === sig) return this.modelChoice.choice;
-    const choice = resolveModel(await abortable(sdk.Cursor.models.list(), signal), wanted);
-    this.modelChoice = { sig, choice };
-    return choice;
-  }
-  loadCursor() {
-    const sdk = this.sdkLoader();
-    if (sdk) this.sdk = sdk;
-    return sdk;
-  }
-  async signedIn(sdk) {
-    if (process.env.CURSOR_API_KEY) return true;
-    try { return (await sdk.Cursor.auth.status()).status === 'logged-in'; } catch { return false; }
-  }
-  showAnswer(key, uri, range, markdown, by, prompt, cacheKey) {
-    const pasted = by === 'pasted';
-    const clean = sanitizeExplanation(markdown);
-    const title = `Likely why · ${pasted ? 'pasted from your agent' : `inferred by ${by}`}`;
-    if (!this.threads.available) return this.showOutside(`## ${title}\n\n${clean}`);
-    this.threads.show(key, uri, range, { state: 'ready', title, markdown: clean, author: pasted ? 'Your agent' : by, prompt, cacheKey });
-  }
-  async showOutside(content) {
-    const doc = await vscode.workspace.openTextDocument({ language: 'markdown', content });
-    await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn && vscode.ViewColumn.Beside, preview: true });
-  }
-  async explainByPaste(key, cacheKey, uri, range, prompt, note) {
-    await vscode.env.clipboard.writeText(prompt);
-    this.lastPaste = { key, cacheKey, uri, range, prompt };
-    if (note) vscode.window.setStatusBarMessage(note, 5000);
-    if (!this.threads.available) {
-      vscode.window.showInformationMessage("Why? prompt copied. Paste it into your agent's chat, copy its answer, then run 'Inline Accept: Paste Answer for Why?'.");
-      return;
-    }
-    this.threads.show(key, uri, range, {
-      state: 'pasting', title: 'Why? · waiting for your agent', author: 'Inline Accept', prompt, cacheKey,
-      markdown: "Prompt copied. Paste it into your agent's chat, copy the answer, then click **Paste answer** (clipboard icon above).",
-    });
-  }
-  async explainChange(uri, key, opts = {}) {
+  async explainChange(uri, key) {
     const t = await this.targetHunk(uri, key);
     if (!t) return vscode.window.setStatusBarMessage('No agent change here to explain', 3000);
     if (t.fMeta && t.fMeta.kind === 'deleted') return vscode.window.setStatusBarMessage('Why? works on added or changed lines', 3000);
     if (!t.hunk) return vscode.window.setStatusBarMessage('Put the cursor on a change first', 3000);
-    const ck = t.hunk.explainKey, tk = t.hunk.threadKey, range = this.explainRange(t.hunk);
-    const hit = !(opts && opts.regenerate) && (await this.cache()).get(ck);
-    if (hit) return this.showAnswer(tk, t.uri, range, hit.markdown, hit.provider, undefined, ck);
     const prompt = this.explainPrompt(t);
-    if (this.cfg('explain.provider', 'cursor') === 'clipboard') return this.explainByPaste(tk, ck, t.uri, range, prompt);
-
-    const consentKey = 'agentReview.explain.consent.cursor', ws = this.context.workspaceState;
-    if (!(ws && ws.get(consentKey))) {
-      const pick = await vscode.window.showInformationMessage(
-        `Why? sends this change and up to ${this.cfg('explain.contextLines', 30)} nearby lines of ${path.basename(t.uri.fsPath)} to Cursor (${this.wantedModel().name}). The agent cannot change files, but it can read any file your account can read on this computer, inside or outside this folder, and anything it reads goes to Cursor too.`,
-        { modal: true }, 'Allow in this workspace', 'Copy prompt instead');
-      if (pick === 'Copy prompt instead') return this.explainByPaste(tk, ck, t.uri, range, prompt);
-      if (pick !== 'Allow in this workspace') return;
-      if (ws) await ws.update(consentKey, true);
-    }
-    const ctx = this.explainContext(t);
-    const secrets = detectSecrets([t.hunk.key.oldText, t.hunk.key.newText, ctx.before, ctx.after].filter(Boolean).join('\n'));
-    if (secrets.length) {
-      const ok = await vscode.window.showWarningMessage(`This change may contain a secret (${secrets.join(', ')}). Send it to Cursor anyway?`, { modal: true }, 'Send anyway');
-      if (ok !== 'Send anyway') return;
-    }
-    const sdk = this.loadCursor();
-    if (!sdk) return this.explainByPaste(tk, ck, t.uri, range, prompt, "Cursor SDK could not load. Paste your agent's answer instead.");
-    if (!await this.signedIn(sdk)) {
-      const pick = await vscode.window.showInformationMessage('Why? uses Cursor. Sign in first.', 'Sign in', 'Copy prompt instead');
-      if (pick === 'Sign in') return this.signIn();
-      if (pick === 'Copy prompt instead') return this.explainByPaste(tk, ck, t.uri, range, prompt);
-      return;
-    }
-    if (this.inflight.has(tk)) return this.inflight.get(tk);
-    if (this.inflight.size >= 2) return vscode.window.setStatusBarMessage('Two explanations are already running', 3000);
-    const p = this.runExplain(sdk, tk, ck, t.uri, range, prompt, t.m.root).finally(() => {
-      if (this.inflight.get(tk) === p) this.inflight.delete(tk);
-    });
-    this.inflight.set(tk, p);
-    return p;
-  }
-  async runExplain(sdk, tk, ck, uri, range, prompt, root) {
-    const secs = Number(this.cfg('explain.timeoutSeconds', 120)) || 120;
-    const ac = new AbortController();
-    let timedOut = false, label = 'Cursor';
-    const timer = setTimeout(() => { timedOut = true; ac.abort(); }, secs * 1000);
-    if (timer && typeof timer.unref === 'function') timer.unref();
-    this.running.add(ac);
-    const loading = markdown => {
-      const meta = this.threads.meta(tk);
-      if (!meta || meta.state !== 'loading') return;
-      const now = this.hunkByThreadKey(tk);
-      this.threads.show(tk, now ? now.f.uri : meta.uri, now ? this.explainRange(now.h) : meta.range, { state: 'loading', title: `Asking ${label}…`, markdown, author: 'Cursor' });
-    };
-    this.threads.show(tk, uri, range, { state: 'loading', title: 'Asking Cursor…', markdown: '$(loading~spin) Asking Cursor…', author: 'Cursor', prompt, cacheKey: ck });
-    this.threads.setAbort(tk, () => ac.abort());
     try {
-      const choice = await this.modelFor(sdk, ac.signal);
-      label = `Cursor (${choice.label})`;
-      loading(`$(loading~spin) Asking ${label}…`);
-      const out = await runCursor(sdk, {
-        prompt, cwd: root, storeDir: path.join(this.storage, 'cursor-agents'),
-        selection: choice.selection, signal: ac.signal, onText: loading,
-      });
-      const by = out.model && out.model.id && out.model.id !== choice.selection.id ? `Cursor (${out.model.id})` : label;
-      const now = this.hunkByThreadKey(tk);
-      if (!now) vscode.window.setStatusBarMessage('That change was decided before the answer arrived. The answer is saved.', 5000);
-      else this.showAnswer(tk, now.f.uri, this.explainRange(now.h), out.text, by, prompt, ck);
-      await (await this.cache()).set(ck, { markdown: out.text, provider: by }).catch(e => this.log(e));
-    } catch (e) {
-      if (ac.signal.aborted && !timedOut) return; // closed by the person, or the window is closing
-      const msg = sanitizeExplanation(timedOut ? `Cursor took longer than ${secs} s.` : (e && e.message) || 'Cursor could not answer.');
-      const now = this.hunkByThreadKey(tk);
-      if (!now) return;
-      if (!this.threads.available) { vscode.window.showWarningMessage(`Why?: ${msg}`); return; }
-      this.threads.show(tk, now.f.uri, this.explainRange(now.h), {
-        state: 'error', title: 'Why? · no answer', author: 'Inline Accept', prompt, cacheKey: ck,
-        markdown: `**No answer.** ${msg}\n\nUse Regenerate to try again, or Copy to get the prompt for another agent.`,
-      });
-    } finally {
-      clearTimeout(timer);
-      this.running.delete(ac);
-    }
-  }
-  async explainAgain(thread) {
-    const meta = thread && this.threads.meta(thread);
-    const now = meta && this.hunkByThreadKey(meta.key);
-    if (!now) return vscode.window.setStatusBarMessage('That change is no longer waiting for review', 3000);
-    return this.explainChange(now.f.uri, now.h.key, { regenerate: true });
-  }
-  async explainCopy(thread) {
-    const meta = thread && this.threads.meta(thread);
-    const text = meta && (meta.state === 'ready' ? meta.markdown : meta.prompt);
-    if (!text) return;
-    await vscode.env.clipboard.writeText(text);
-    vscode.window.setStatusBarMessage(meta.state === 'ready' ? 'Explanation copied' : 'Prompt copied', 3000);
-  }
-  async explainPaste(thread) {
-    const meta = (thread && this.threads.meta(thread)) || this.lastPaste;
-    if (!meta) return vscode.window.setStatusBarMessage('Ask Why? on a change first', 3000);
-    const text = String((await vscode.env.clipboard.readText()) || '');
-    if (!text.trim() || (meta.prompt && text.trim() === meta.prompt.trim())) return vscode.window.setStatusBarMessage("Copy your agent's answer first", 3000);
-    const markdown = sanitizeExplanation(text).trim();
-    const ck = meta.cacheKey || meta.key;
-    const now = this.hunkByThreadKey(meta.key);
-    this.showAnswer(meta.key, now ? now.f.uri : meta.uri, now ? this.explainRange(now.h) : meta.range, markdown, 'pasted', meta.prompt, ck);
-    await (await this.cache()).set(ck, { markdown, provider: 'pasted' }).catch(e => this.log(e));
-  }
-  explainClose(thread) {
-    const meta = thread && this.threads.meta(thread);
-    if (meta) {
-      this.inflight.delete(meta.key);
-      this.threads.close(meta.key);
-    }
-  }
-  async signIn() {
-    const sdk = this.loadCursor();
-    if (!sdk) return vscode.window.showWarningMessage('Inline Accept: the Cursor SDK could not load on this machine.');
-    try {
-      await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Signing in to Cursor. Finish in your browser.', cancellable: true }, (_p, token) => {
-        const ac = new AbortController();
-        if (token && typeof token.onCancellationRequested === 'function') token.onCancellationRequested(() => ac.abort());
-        return sdk.Cursor.auth.login({ openBrowser: url => { vscode.env.openExternal(vscode.Uri.parse(url)); }, signal: ac.signal });
-      });
-    } catch (e) {
-      return vscode.window.showWarningMessage(`Inline Accept: Cursor sign-in did not finish: ${e.message}`);
-    }
-    this.modelChoice = null;
-    vscode.window.showInformationMessage('Signed in to Cursor');
-  }
-  async disposeExplain() {
-    this.threads.dispose();
-    for (const ac of this.running) ac.abort();
-    const agent = this.sdk && this.sdk.Agent;
-    if (agent && typeof agent.disposeLocalStores === 'function') await agent.disposeLocalStores().catch(() => {});
+      const cmds = typeof vscode.commands.getCommands === 'function' ? await vscode.commands.getCommands(true) : null;
+      if (!cmds || cmds.includes('workbench.action.chat.open')) {
+        await vscode.commands.executeCommand('workbench.action.chat.open', { query: prompt, isPartialQuery: true });
+        return prompt;
+      }
+    } catch { /* fall through to clipboard */ }
+    await vscode.env.clipboard.writeText(prompt);
+    vscode.window.setStatusBarMessage("Why? prompt copied — paste it into your agent's chat", 5000);
+    return prompt;
   }
   async files(action, list, opts = {}) {
     if (!list.length) return;
@@ -1313,7 +1111,6 @@ class Review {
             removed: h.removed,
             preview: h.preview,
             risks: h.risks,
-            explained: !!(this.explainCache && this.explainCache.get(h.explainKey)),
           })),
           active: !!active && active.fsPath === f.uri.fsPath,
         })),
@@ -1443,12 +1240,7 @@ async function activate(context) {
     allInOne: () => r.allInOne(),
     acceptAll: () => r.all('accept'),
     rejectAll: () => r.all('reject'),
-    explainChange: (u, k, o) => r.explainChange(u, k, o),
-    explainRegenerate: th => r.explainAgain(th),
-    explainCopy: th => r.explainCopy(th),
-    explainPaste: th => r.explainPaste(th),
-    explainClose: th => r.explainClose(th),
-    explainSignIn: () => r.signIn(),
+    explainChange: (u, k) => r.explainChange(u, k),
   };
   for (const [k, fn] of Object.entries(commands)) sub(vscode.commands.registerCommand(`agentReview.${k}`, safe(fn)));
   sub(
@@ -1496,12 +1288,9 @@ async function activate(context) {
       ? [w.onDidChangeConfiguration(safe(async e => { if (e.affectsConfiguration('agentReview')) { await r.syncWorkspaceFolders(); await r.decorateAll(); } }))]
       : []),
     { dispose: () => { clearTimeout(r.announceTimer); clearTimeout(r.writeTimer); for (const k of [...r.folders.keys()]) r.removeFolder(k); } },
-    { dispose: () => r.disposeExplain() },
   );
   for (const f of [...w.workspaceFolders || []].sort((a, b) => a.uri.fsPath.length - b.uri.fsPath.length)) await safe(() => r.addFolder(f))();
   await r.refresh();
-  // Saved Why? answers mark their changes in the review list from the start.
-  r.cache().then(() => r.sidebar.update(), e => r.log(e));
   return r;
 }
 

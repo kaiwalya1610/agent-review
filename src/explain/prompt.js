@@ -1,24 +1,18 @@
 'use strict';
-// What "Why?" asks an agent, and how its answer is made safe to show.
-const crypto = require('crypto');
+// What "Why?" prefills into the chat pane for a change.
 
 const MAX_PROMPT_CHARS = 24000;
-const MAX_ANSWER_CHARS = 12000;
 const CUT = '[cut]';
 
-const INSTRUCTIONS = [
-  'You are helping a person review a code change that a coding agent made. Explain it so a beginner understands.',
-  'Do not modify any file. Do not write a plan. You may read other files in this folder if it helps. Answer directly.',
-  'Reply in Markdown only, at most 250 words, with exactly these sections:',
-  '### What changed',
-  'One or two plain sentences.',
-  '### Likely why',
-  'Bullets. Point to evidence in the code. If the reason cannot be told from the code, write "Unclear from the code".',
-  '### Try it with example data',
-  'Pick tiny made-up input values and show what the old code and the new code do with them, step by step or as a before/after table.',
-  '### Watch out for',
-  'Zero to three bullets. Write "Nothing notable" if there is nothing.',
-  'No HTML, no images, no links.',
+const DEFAULT_INSTRUCTIONS = [
+  'Do not modify any files. Explain this change in simple, plain terms so I can review it:',
+  '',
+  '1. **Why it is here:** Explain why this specific code/function exists here. If the reason cannot be confirmed from the codebase, say "Unclear from the code".',
+  '2. **What it does:** Walk through what this change does in plain language.',
+  '3. **Role in the overall changes:** Explain how this piece fits into the broader changes in this file/repo and what calls or depends on it.',
+  '4. **Dry run:** Trace a small, concrete example input step by step (showing before vs. after if modified).',
+  '5. **Visual flow (if helpful):** Include a short ASCII or Mermaid flowchart/diagram if branching, state transitions, or data flow are non-trivial.',
+  '6. **Watch out for:** Call out edge cases, subtle side effects, or risks (or say "Nothing notable").',
 ].join('\n');
 
 function linesOf(text) {
@@ -64,14 +58,16 @@ function cut(text, max, keepEnd) {
 }
 
 function render(i, parts) {
+  const instructions = (i.instructions && String(i.instructions).trim()) || DEFAULT_INSTRUCTIONS;
   const where = i.lineStart === i.lineEnd ? `line ${i.lineStart + 1}` : `lines ${i.lineStart + 1}-${i.lineEnd + 1}`;
   const facts = [
     `File: \`${i.path}\` (${where})${i.symbol ? `, in \`${i.symbol}\`` : ''}. ${i.kind === 'created' ? 'This is a new file.' : 'This file was modified.'}`,
   ];
   if (i.commit) facts.push(`The agent committed it as: ${i.commit}`);
+  if (i.otherFiles && i.otherFiles.length) facts.push(`Other changed files in this review: ${i.otherFiles.join(', ')}`);
   if (i.riskLabels && i.riskLabels.length) facts.push(`Automatic checks flagged: ${i.riskLabels.join(', ')}`);
   const block = (title, text) => (text ? `\n${title}\n${fenced(text)}\n` : '');
-  return `${INSTRUCTIONS}\n\n${facts.join('\n')}\n`
+  return `${instructions}\n\n${facts.join('\n')}\n`
     + block('Code just before the change:', parts.before)
     + (i.kind === 'created' ? '' : block('Lines the agent removed:', parts.oldText || ''))
     + block(i.kind === 'created' ? 'The new file:' : 'Lines the agent added:', parts.newText || '')
@@ -103,45 +99,4 @@ function buildExplainPrompt(input) {
   return out.length > MAX_PROMPT_CHARS ? out.slice(0, MAX_PROMPT_CHARS) : out;
 }
 
-// ---- answer safety ----
-const FENCE = /^ {0,3}(`{3,}|~{3,})/;
-
-function cleanProse(text) {
-  return text
-    .replace(/^ {0,3}\[[^\]\n]+\]:[ \t]*\S.*$/gm, '')
-    .replace(/<!--[\s\S]*?(-->|$)/g, '')
-    .replace(/!\[([^\]\n]*)\]\([^)\n]*\)/g, '$1')
-    .replace(/!\[([^\]\n]*)\]\[[^\]\n]*\]/g, '$1')
-    .replace(/\[([^\]\n]*)\]\([^)\n]*\)/g, '$1')
-    .replace(/\[([^\]\n]+)\]\[[^\]\n]*\]/g, '$1')
-    .replace(/<(?:[a-z][a-z0-9+.-]*):[^>\s]*>/gi, '')
-    .replace(/<\/?[a-zA-Z][^>]*>/g, '')
-    .replace(/\b(?:command:|file:\/\/|vscode:\/\/|data:)\S*/gi, '')
-    .replace(/!\[/g, '[');
-}
-
-function sanitizeExplanation(md) {
-  let text = String(md || '').replace(/\u0000/g, '').replace(/\r\n/g, '\n');
-  const long = text.length > MAX_ANSWER_CHARS;
-  if (long) text = text.slice(0, MAX_ANSWER_CHARS);
-  const out = [];
-  let prose = [], fence = null;
-  const flush = () => { if (prose.length) out.push(cleanProse(prose.join('\n'))); prose = []; };
-  for (const line of text.split('\n')) {
-    const m = FENCE.exec(line);
-    if (fence) {
-      out.push(line);
-      if (m && m[1][0] === fence[0] && m[1].length >= fence.length && !line.trim().slice(m[1].length).trim()) fence = null;
-    } else if (m && !(m[1][0] === '`' && line.slice(m[0].length).includes('`'))) {
-      flush(); out.push(line); fence = m[1];
-    } else prose.push(line);
-  }
-  flush();
-  return out.join('\n') + (long ? '\n\n_[answer cut]_' : '');
-}
-
-function explainKey(root, rel, oldText, newText) {
-  return crypto.createHash('sha1').update([root, rel, oldText, newText].join('\0')).digest('hex');
-}
-
-module.exports = { buildExplainPrompt, contextAround, sanitizeExplanation, explainKey, MAX_PROMPT_CHARS, MAX_ANSWER_CHARS };
+module.exports = { buildExplainPrompt, contextAround, DEFAULT_INSTRUCTIONS, MAX_PROMPT_CHARS };
