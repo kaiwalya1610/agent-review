@@ -1,4 +1,4 @@
-# Inline Accept
+# Vetted
 
 Accept or reject changes made by any coding agent (Claude Code, Antigravity, Codex, or CLI scripts), inside the file, with hunk and line-level control, local symbol and risk insights, and full undo/redo.
 

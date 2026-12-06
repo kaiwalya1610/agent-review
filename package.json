@@ -1,15 +1,38 @@
 {
-  "name": "agent-review",
-  "displayName": "Inline Accept",
+  "name": "vetted",
+  "displayName": "Vetted: Review AI Agent Edits Inline",
   "description": "Accept or reject changes made by any coding agent, inside the file, with line-level control, risk insights, and undo/redo.",
   "version": "0.6.0",
-  "publisher": "local",
-  "private": true,
+  "publisher": "kaiwalya1610",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kaiwalya1610/agent-review"
+  },
+  "bugs": {
+    "url": "https://github.com/kaiwalya1610/agent-review/issues"
+  },
+  "homepage": "https://github.com/kaiwalya1610/agent-review#readme",
+  "keywords": [
+    "ai",
+    "agent",
+    "review",
+    "diff",
+    "inline",
+    "accept",
+    "reject",
+    "claude",
+    "cursor",
+    "copilot",
+    "codex"
+  ],
   "engines": {
     "vscode": "^1.90.0"
   },
   "categories": [
-    "Other"
+    "AI",
+    "SCM Providers"
   ],
   "main": "./src/extension.js",
   "activationEvents": [
@@ -21,7 +44,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": false,
-      "description": "Inline Accept runs git in the folder."
+      "description": "Vetted runs git in the folder."
     },
     "virtualWorkspaces": false
   },
@@ -31,7 +54,7 @@
   },
   "contributes": {
     "configuration": {
-      "title": "Inline Accept",
+      "title": "Vetted",
       "properties": {
         "agentReview.openInlineDiff": {
           "type": "boolean",
@@ -148,138 +171,138 @@
       {
         "command": "agentReview.open",
         "title": "Review File",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(diff)"
       },
       {
         "command": "agentReview.openPlain",
         "title": "Show Plain File",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(go-to-file)"
       },
       {
         "command": "agentReview.next",
         "title": "Next Change",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(arrow-down)"
       },
       {
         "command": "agentReview.previous",
         "title": "Previous Change",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(arrow-up)"
       },
       {
         "command": "agentReview.acceptChange",
         "title": "Accept Change at Cursor",
-        "category": "Inline Accept"
+        "category": "Vetted"
       },
       {
         "command": "agentReview.rejectChange",
         "title": "Reject Change at Cursor",
-        "category": "Inline Accept"
+        "category": "Vetted"
       },
       {
         "command": "agentReview.acceptSelection",
         "title": "Accept Selected Lines",
-        "category": "Inline Accept"
+        "category": "Vetted"
       },
       {
         "command": "agentReview.rejectSelection",
         "title": "Reject Selected Lines",
-        "category": "Inline Accept"
+        "category": "Vetted"
       },
       {
         "command": "agentReview.rejectWithNote",
         "title": "Reject with Note for Agent",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(comment)"
       },
       {
         "command": "agentReview.acceptFile",
         "title": "Accept File",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(check)"
       },
       {
         "command": "agentReview.rejectFile",
         "title": "Reject File",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(discard)"
       },
       {
         "command": "agentReview.deferFile",
         "title": "Defer File for Later",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(bookmark)"
       },
       {
         "command": "agentReview.acceptAll",
         "title": "Accept All",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(check-all)"
       },
       {
         "command": "agentReview.rejectAll",
         "title": "Reject All",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(clear-all)"
       },
       {
         "command": "agentReview.undo",
         "title": "Undo Last Accept or Reject",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(history)"
       },
       {
         "command": "agentReview.redo",
         "title": "Redo Last Undo",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(redo)"
       },
       {
         "command": "agentReview.copyFeedback",
         "title": "Copy Rejection Feedback for Agent",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(copy)"
       },
       {
         "command": "agentReview.nextRisk",
         "title": "Jump to Next Risky Change",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(warning)"
       },
       {
         "command": "agentReview.toggleSideBySide",
         "title": "Toggle Inline / Side-by-Side Diff",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(split-horizontal)"
       },
       {
         "command": "agentReview.walkthrough",
         "title": "Start Guided Review",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(compass)"
       },
       {
         "command": "agentReview.menu",
         "title": "Show Menu",
-        "category": "Inline Accept"
+        "category": "Vetted"
       },
       {
         "command": "agentReview.ignoreFile",
         "title": "Stop Reviewing This File",
-        "category": "Inline Accept"
+        "category": "Vetted"
       },
       {
         "command": "agentReview.allInOne",
         "title": "Show All Files in One View",
-        "category": "Inline Accept"
+        "category": "Vetted"
       },
       {
         "command": "agentReview.explainChange",
         "title": "Explain This Change (Why?)",
-        "category": "Inline Accept",
+        "category": "Vetted",
         "icon": "$(sparkle)"
       }
     ],
@@ -440,7 +463,7 @@
       "activitybar": [
         {
           "id": "agentReview",
-          "title": "Inline Accept",
+          "title": "Vetted",
           "icon": "media/icon.svg"
         }
       ]

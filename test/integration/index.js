@@ -11,7 +11,7 @@ async function main(results) {
   const root = vscode.workspace.workspaceFolders[0].uri.fsPath, P = p => path.join(root, p), U = p => vscode.Uri.file(P(p));
   const w = (p, t) => fs.writeFileSync(P(p), t), rd = p => fs.readFileSync(P(p), 'utf8');
   const cmd = (c, ...a) => vscode.commands.executeCommand(c, ...a);
-  const ext = vscode.extensions.getExtension('local.agent-review');
+  const pkg = require('../../package.json'), ext = vscode.extensions.getExtension(`${pkg.publisher}.${pkg.name}`);
   const r = await ext.activate();
   assert.ok(r, 'extension returned nothing, active=' + ext.isActive);
   const t = r.folders.get(root).tracker; t.remove = p => fs.promises.unlink(p);

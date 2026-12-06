@@ -39,7 +39,7 @@ class Review {
     this.badgeChanged = new vscode.EventEmitter();
     this.messages = [];       // things worth knowing that are not changes
     this.status = vscode.window.createStatusBarItem('agentReview', vscode.StatusBarAlignment.Left, 100);
-    this.status.name = 'Inline Accept';
+    this.status.name = 'Vetted';
     this.status.command = 'agentReview.menu';
     this.added = vscode.window.createTextEditorDecorationType({
       isWholeLine: true,
@@ -256,7 +256,7 @@ class Review {
     }
   }
   log(e) { console.error('[agent-review]', e); }
-  fail(e) { this.log(e); vscode.window.showErrorMessage(`Inline Accept: ${e.message}`); }
+  fail(e) { this.log(e); vscode.window.showErrorMessage(`Vetted: ${e.message}`); }
 
   find(uri) {
     if (!uri || uri.scheme !== 'file') return null;
@@ -924,7 +924,7 @@ class Review {
     await this.files(action, list, { label });
   }
   async report(r) {
-    if (r.errors.length) vscode.window.showWarningMessage(`Inline Accept: ${r.errors.slice(0, 3).join(' ')}`);
+    if (r.errors.length) vscode.window.showWarningMessage(`Vetted: ${r.errors.slice(0, 3).join(' ')}`);
     await this.refresh();
   }
   async undo(batchId) {
@@ -1215,7 +1215,7 @@ class Review {
 
 async function activate(context) {
   const r = new Review(context), w = vscode.workspace, sub = (...d) => context.subscriptions.push(...d);
-  const safe = fn => async (...a) => { try { return await fn(...a); } catch (e) { r.log(e); vscode.window.showErrorMessage(`Inline Accept: ${e.message}`); } };
+  const safe = fn => async (...a) => { try { return await fn(...a); } catch (e) { r.log(e); vscode.window.showErrorMessage(`Vetted: ${e.message}`); } };
   const commands = {
     open: (u) => r.open(u && u.uri || u || r.activeUri()),
     openPlain: async u => { u = u || r.activeUri(); if (u) { r.plain.add(u.fsPath); await vscode.window.showTextDocument(u); } },
