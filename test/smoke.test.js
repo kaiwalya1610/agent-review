@@ -52,8 +52,9 @@ test('extension activates, announces once, and drives commands including undo/re
   try {
     const r = await require('../src/extension').activate({ subscriptions: subs, storageUri: uri(root + '-store') });
     global.__ar.make = (root2, store2) => { const x = new r.constructor({ subscriptions: [], storageUri: uri(store2) }); return x; };
+    global.__ar.vs = vs;
     assert.equal(ctx['agentReview.active'], false);
-    assert.equal(Object.keys(cmds).length, 24);
+    assert.equal(Object.keys(cmds).length, 25);
 
     const t = r.folders.get(root).tracker;
     for (const v of ['a\nB\nc\nd\n', 'a\nB\nC\nd\n']) { fs.writeFileSync(path.join(root, 'a.txt'), v); await t.changed(['a.txt']); await r.refreshing; }
@@ -158,4 +159,35 @@ test('a worktree inside the project is followed from the commit it started at', 
   r = global.__ar.make(root, store); await r.addRoot(root, {}); await r.refresh(); // made while the editor was closed
   assert.deepEqual(r.summary.map(f => f.label), ['worktree w/a.txt']);
   await r.folders.get(root).tracker.changed(['.claude/worktrees/w/a.txt']); assert.equal(r.folders.get(root).tracker.current.size, 0);
+});
+
+test('stores of folders that no longer exist are swept, others kept', async () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'art-'))), store = path.join(dir, 'store'), live = path.join(dir, 'live');
+  fs.mkdirSync(live);
+  const put = (id, root) => { fs.mkdirSync(path.join(store, id, 'objects'), { recursive: true }); fs.writeFileSync(path.join(store, id, 'index.json'), JSON.stringify({ root })); };
+  put('gone', path.join(dir, 'deleted-worktree')); put('kept', live);
+  fs.mkdirSync(path.join(store, 'unreadable'));
+  await global.__ar.make(live, store).sweepStores();
+  assert.deepEqual(fs.readdirSync(store).sort(), ['kept', 'unreadable']);
+});
+
+test('reset review history re-baselines the project and clears undo and notes', async () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'art-'))), root = path.join(dir, 'p'), store = path.join(dir, 'store');
+  fs.mkdirSync(root); fs.writeFileSync(path.join(root, 'a.txt'), 'a\n');
+  const vs = global.__ar.vs, warn = vs.window.showWarningMessage; let asked = '';
+  const r = global.__ar.make(root, store); await r.addRoot(root, {});
+  let t = r.folders.get(root).tracker;
+  fs.writeFileSync(path.join(root, 'a.txt'), 'agent\n'); await t.changed(['a.txt']); await r.refresh();
+  assert.equal(r.summary.length, 1);
+  try {
+    vs.window.showWarningMessage = async (m, o, b) => { asked = `${m} ${o.detail}`; return undefined; };
+    await r.resetHistory(); assert.equal(r.summary.length, 1); // cancelled: nothing changes
+    assert.match(asked, /1 undecided file will be kept/);
+    vs.window.showWarningMessage = async (m, o, b) => b;
+    await r.resetHistory();
+  } finally { vs.window.showWarningMessage = warn; }
+  t = r.folders.get(root).tracker;
+  assert.equal(r.summary.length, 0); assert.equal(t.undoStack.length, 0); assert.equal(t.notes.length, 0);
+  assert.equal(await t.base('a.txt'), 'agent\n');
+  assert.equal(fs.readdirSync(store).length, 1);
 });

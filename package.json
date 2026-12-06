@@ -304,6 +304,11 @@
         "title": "Explain This Change (Why?)",
         "category": "Vetted",
         "icon": "$(sparkle)"
+      },
+      {
+        "command": "agentReview.resetHistory",
+        "title": "Reset Review History",
+        "category": "Vetted"
       }
     ],
     "views": {

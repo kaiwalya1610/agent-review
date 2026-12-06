@@ -24,6 +24,8 @@ Accept or reject changes made by any coding agent (Claude Code, Antigravity, Cod
 
 It covers every local project you open (filter live with `agentReview.onlyFolders`), nested git repositories, and git worktrees where agents often work. Copies of your text files and SHA-referenced undo/redo history stay strictly in workspace storage on this machine (`0600` permissions). Nothing is sent anywhere.
 
+To start over, run **Vetted: Reset Review History** (or pick it from the status-bar menu): whatever is on disk becomes the new accepted copy, and undo history and rejection notes are cleared. Stored copies for folders that no longer exist, such as removed worktrees, are deleted automatically when the extension starts.
+
 Gitignored files are left out; tracked folders inside git repos (including `build/` or `target/`) are reviewed normally. Files that look like secrets (`.env`, keys, `credentials.json`), binaries, files over 1 MB, and pre-existing untracked files are never copied automatically and are named in the sidebar (with a one-click **Track from now** option where safe).
 
 Anything written to disk outside the editor counts as an agent change. Edits saved inside the editor count as yours and rebase cleanly around pending agent changes. Branch switches, pulls, merges, and resets are separated via git reflog and not mixed into the review, while agent commits stay under review with their commit hash shown.

@@ -73,7 +73,7 @@ test('Why? opens Cursor chat pane with predefined prompt and lines, with custom 
       return { uri: h.uri(path.join(root, rel)), key: f.hunks[0].key, f };
     };
 
-    assert.equal(Object.keys(cmds).length, 24);
+    assert.equal(Object.keys(cmds).length, 25);
     assert.ok(cmds['agentReview.explainChange']);
 
     // Entry points: CodeLens and hover

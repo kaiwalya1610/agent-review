@@ -201,6 +201,47 @@ class Review {
     }
     await this.refresh();
   }
+  // Stores whose folder is gone (a deleted worktree, a cleaned-up temp dir)
+  // are never opened again, so drop them.
+  async sweepStores() {
+    for (const id of await fs.readdir(this.storage).catch(() => [])) {
+      const dir = path.join(this.storage, id);
+      const saved = await fs.readFile(path.join(dir, 'index.json'), 'utf8').then(JSON.parse, () => null);
+      if (saved && typeof saved.root === 'string' && !await this.exists(saved.root)) await fs.rm(dir, { recursive: true, force: true });
+    }
+  }
+  // Forget everything known about a project: what is on disk now becomes the
+  // accepted copy, and undo history and notes start empty.
+  async resetHistory() {
+    let roots = [...this.folders].filter(([, f]) => !f.parent).map(([r]) => r);
+    if (!roots.length) return vscode.window.setStatusBarMessage('Vetted: no project is being tracked', 3000);
+    if (roots.length > 1) {
+      const pick = await vscode.window.showQuickPick([
+        { label: 'All projects', roots },
+        ...roots.map(r => ({ label: path.basename(r), description: r, roots: [r] })),
+      ], { title: 'Reset review history for' });
+      if (!pick) return;
+      roots = pick.roots;
+    }
+    const family = r => [r, ...[...this.folders].filter(([, c]) => c.parent === r).flatMap(([k]) => family(k))];
+    const all = roots.flatMap(family).map(r => this.folders.get(r));
+    const n = all.reduce((s, f) => s + f.tracker.current.size, 0);
+    const name = roots.length === 1 ? path.basename(roots[0]) : plural(roots.length, 'project');
+    const ok = await vscode.window.showWarningMessage(
+      `Reset review history for ${name}?`,
+      { modal: true, detail: `${n ? `${plural(n, 'undecided file')} will be kept as they are now. ` : ''}Undo history and rejection notes are cleared. This cannot be undone.` },
+      'Reset',
+    );
+    if (ok !== 'Reset') return;
+    for (const r of roots) this.removeFolder(r);
+    for (const f of all) {
+      await f.tracker.run(() => {}); // let a save in progress finish first
+      if (path.dirname(f.tracker.storeDir) === this.storage) await fs.rm(f.tracker.storeDir, { recursive: true, force: true });
+    }
+    for (const r of roots) await this.addRoot(r, {});
+    await this.refresh();
+    vscode.window.setStatusBarMessage(`Vetted: review history reset for ${name}`, 4000);
+  }
   async syncWorkspaceFolders() {
     const only = this.cfg('onlyFolders', []) || [];
     const extraSkip = new Set(this.cfg('extraSkipDirs', []) || []);
@@ -1201,6 +1242,7 @@ class Review {
       { label: '$(redo) Redo last undo', run: () => this.redo() },
       { label: '$(copy) Copy rejection feedback for agent', run: () => this.copyFeedback() },
       { label: '$(split-horizontal) Toggle inline / side-by-side diff', run: () => this.toggleSideBySide() },
+      { label: '$(trash) Reset review history…', run: () => this.resetHistory() },
       { label: 'Files', kind: vscode.QuickPickItemKind.Separator },
       ...this.summary.map(f => ({
         label: f.label,
@@ -1241,6 +1283,7 @@ async function activate(context) {
     acceptAll: () => r.all('accept'),
     rejectAll: () => r.all('reject'),
     explainChange: (u, k) => r.explainChange(u, k),
+    resetHistory: () => r.resetHistory(),
   };
   for (const [k, fn] of Object.entries(commands)) sub(vscode.commands.registerCommand(`agentReview.${k}`, safe(fn)));
   sub(
@@ -1289,6 +1332,7 @@ async function activate(context) {
       : []),
     { dispose: () => { clearTimeout(r.announceTimer); clearTimeout(r.writeTimer); for (const k of [...r.folders.keys()]) r.removeFolder(k); } },
   );
+  await safe(() => r.sweepStores())();
   for (const f of [...w.workspaceFolders || []].sort((a, b) => a.uri.fsPath.length - b.uri.fsPath.length)) await safe(() => r.addFolder(f))();
   await r.refresh();
   return r;
