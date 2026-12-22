@@ -73,18 +73,25 @@ test('Why? opens Cursor chat pane with predefined prompt and lines, with custom 
       return { uri: h.uri(path.join(root, rel)), key: f.hunks[0].key, f };
     };
 
-    assert.equal(Object.keys(cmds).length, 25);
-    assert.ok(cmds['agentReview.explainChange']);
+    assert.equal(Object.keys(cmds).length, 37);
+    assert.ok(cmds['agentReview.explainChange']); assert.ok(cmds['agentReview.visualizeChange']);
 
     // Entry points: CodeLens and hover
     const a = await edit('a.py', 'def add(a, b):\n    return a - b\n', 'def add(a, b):\n    return a + b\n');
     const doc = { uri: a.uri, isDirty: false, lineCount: 3, getText: () => fs.readFileSync(a.uri.fsPath, 'utf8'), lineAt: i => ({ text: fs.readFileSync(a.uri.fsPath, 'utf8').split('\n')[i] || '' }) };
     const lens = (await r.lenses(doc)).find(l => /^\$\(sparkle\) Why\?/.test(l.command.title));
-    assert.ok(lens); assert.equal(lens.command.command, 'agentReview.explainChange');
+    assert.ok(lens); assert.equal(lens.command.command, 'agentReview.visualizeChange'); assert.deepEqual(lens.command.arguments, [a.uri, a.key]);
     const md = r.hunkHover(a.uri, a.f.hunks[0].key, []);
-    assert.match(md.value, /command:agentReview\.explainChange\?/); assert.ok(md.isTrusted.enabledCommands.includes('agentReview.explainChange'));
+    assert.match(md.value, /\[\$\(sparkle\) Why\?\]\(command:agentReview\.visualizeChange\?/); assert.match(md.value, /\[\$\(comment-discussion\) Ask in chat\]\(command:agentReview\.explainChange\?/);
+    for (const c of ['agentReview.visualizeChange', 'agentReview.explainChange']) assert.ok(md.isTrusted.enabledCommands.includes(c), c);
+    // The picture is local: no chat, no clipboard, and the files stay as they were
+    const before = fs.readdirSync(root).sort(); h.executed.length = 0;
+    await cmds['agentReview.visualizeChange'](a.uri, a.key);
+    assert.ok(h.executed.some(x => x.id === 'agentReview.sidebar.focus')); assert.ok(!h.executed.some(x => x.id === 'workbench.action.chat.open')); assert.equal(h.clip, '');
+    assert.ok(h.executed.some(x => x.id === 'vscode.diff'));
+    assert.deepEqual(fs.readdirSync(root).sort(), before); assert.equal(r.focusCid, r.changes.find(c => c.path === 'a.py').cid);
 
-    // Clicking Why? opens workbench.action.chat.open with prefilled prompt and leaves project files untouched
+    // Ask in chat (explainChange) opens workbench.action.chat.open with prefilled prompt and leaves project files untouched
     const filesBefore = fs.readdirSync(root).sort();
     await cmds['agentReview.explainChange'](a.uri, a.key);
     const call = h.executed.find(x => x.id === 'workbench.action.chat.open');

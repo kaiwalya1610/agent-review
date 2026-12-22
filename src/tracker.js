@@ -11,6 +11,8 @@ const MAX_TOTAL = { repo: 300 * 1024 * 1024, plain: 50 * 1024 * 1024 }; // copie
 const MAX_UNDO = 150, MAX_UNDO_BYTES = 5 * 1024 * 1024;
 const HARD_SKIP_DIRS = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__']);
 const PLAIN_SKIP_DIRS = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__', 'dist', 'build', '.next', '.cache', 'target', 'coverage']);
+// Vetted's own files at the project root. Anything else under a .vetted folder is reviewed like any file.
+const OWN_FILES = new Set(['.vetted/why.jsonl', '.vetted/.gitignore']);
 // Never copied to storage, even when the project does not gitignore them.
 const SECRET = /(^|\/)(\.env(\.(?!example$|sample$|template$).*)?|.*\.(pem|key|p12|pfx|keystore)|id_(rsa|ed25519|ecdsa|dsa)|credentials(\.json)?|\.npmrc|\.netrc|\.pypirc)$/i;
 const sha = t => crypto.createHash('sha1').update(t).digest('hex');
@@ -28,6 +30,7 @@ class Tracker extends EventEmitter {
     this.extraSkip = new Set(extraSkip);
     this.index = new Map();     // path -> { sha, mode }: the accepted copy
     this.current = new Map();   // path -> text on disk, or null if deleted; pending files only
+    this.reviewed = new Map();  // path -> { sha, current, hunks } from the latest pending() scan; never saved
     this.undoStack = [];        // [{ id, action, time, label, records }]
     this.redoStack = [];
     this.saving = new Set();    // files the editor is writing right now
@@ -48,6 +51,11 @@ class Tracker extends EventEmitter {
     this.wasIgnored = new Set();
     this.repos = [];            // repositories inside this folder, tracked on their own
     this.head = null;
+    this.loaded = false;        // index and undo history read in full; until then nothing may be deleted
+    this.storeSuspect = false;  // index.json or undo.json exists but cannot be read: never delete
+    this.readOnly = false;      // saved data cannot be read or understood: never overwrite it
+    this.dead = false;          // the folder was closed: no more writes to its store
+    this.obsolete = false;      // some stored copy may have lost its last reference
     this.chain = Promise.resolve();
   }
 
@@ -74,7 +82,7 @@ class Tracker extends EventEmitter {
   // Inside a git repo, let .gitignore govern dist/build/target/coverage so tracked
   // source folders with those names (e.g. src/target/foo.ts) are never silently dropped.
   outside(p) {
-    if (!p || p.startsWith('..') || path.isAbsolute(p)) return true;
+    if (!p || p.startsWith('..') || path.isAbsolute(p) || OWN_FILES.has(p)) return true;
     const skip = this.isRepo ? HARD_SKIP_DIRS : PLAIN_SKIP_DIRS;
     return p.split('/').some(s => skip.has(s) || this.extraSkip.has(s));
   }
@@ -194,9 +202,10 @@ class Tracker extends EventEmitter {
   }
   async setBase(p, text, mode) {
     this.others.delete(p);
-    if (text === null) { this.index.delete(p); this.dirty = true; return; }
+    if (text === null) { if (this.index.delete(p)) this.obsolete = true; this.dirty = true; return; }
     const h = await this.storeObject(text);
     const old = this.index.get(p);
+    if (old && old.sha !== h) this.obsolete = true;
     this.index.set(p, { sha: h, mode: mode ?? (old && old.mode) ?? 0o644 });
     this.dirty = true;
   }
@@ -210,7 +219,7 @@ class Tracker extends EventEmitter {
     await fs.rename(f + '.tmp', f);
   }
   async save() {
-    if (!this.dirty) return;
+    if (!this.dirty || this.readOnly || this.dead) return;
     await this.replace(path.join(this.storeDir, 'index.json'), JSON.stringify({
       root: this.root, head: this.head, files: [...this.index], others: [...this.others],
       times: [...this.times], edits: [...this.edits], committed: [...this.committed],
@@ -221,35 +230,39 @@ class Tracker extends EventEmitter {
     this.dirty = false;
   }
   async saveUndo() {
-    while (this.undoStack.length > MAX_UNDO) this.undoStack.shift();
-    while (this.redoStack.length > MAX_UNDO) this.redoStack.shift();
+    if (this.readOnly || this.dead) return;
+    while (this.undoStack.length > MAX_UNDO) { this.undoStack.shift(); this.obsolete = true; }
+    while (this.redoStack.length > MAX_UNDO) { this.redoStack.shift(); this.obsolete = true; }
     let text = JSON.stringify({ undo: this.undoStack, redo: this.redoStack });
     while (this.undoStack.length > 1 && text.length > MAX_UNDO_BYTES) {
-      this.undoStack.shift();
+      this.undoStack.shift(); this.obsolete = true;
       text = JSON.stringify({ undo: this.undoStack, redo: this.redoStack });
     }
     if (text.length > MAX_UNDO_BYTES && this.redoStack.length) {
-      this.redoStack = [];
+      this.redoStack = []; this.obsolete = true;
       text = JSON.stringify({ undo: this.undoStack, redo: [] });
     }
+    if (text.length > MAX_UNDO_BYTES) this.obsolete = true;
     await this.replace(path.join(this.storeDir, 'undo.json'), text.length > MAX_UNDO_BYTES ? '{"undo":[],"redo":[]}' : text);
   }
   async done() { await this.save(); this.emit('change'); }
 
   // Normalize loaded undo.json (supports both v0.3 legacy arrays and v0.4 SHA batches).
+  // Anything not understood is left on disk untouched: the store becomes read-only.
   loadUndoData(raw) {
+    const keep = list => {
+      const out = list.filter(b => b && Array.isArray(b.records) && b.records.length);
+      if (out.length !== list.length) this.readOnly = this.storeSuspect = true;
+      return out;
+    };
+    this.undoStack = []; this.redoStack = [];
     if (Array.isArray(raw)) {
-      this.undoStack = raw.map((entry, idx) => Array.isArray(entry)
+      this.undoStack = keep(raw.map((entry, idx) => Array.isArray(entry)
         ? { id: `legacy-${idx}`, action: 'unknown', time: 0, label: `${entry.length} file${entry.length === 1 ? '' : 's'}`, records: entry }
-        : entry).filter(b => b && Array.isArray(b.records) && b.records.length);
-      this.redoStack = [];
-    } else if (raw && typeof raw === 'object') {
-      this.undoStack = Array.isArray(raw.undo) ? raw.undo.filter(b => b && Array.isArray(b.records) && b.records.length) : [];
-      this.redoStack = Array.isArray(raw.redo) ? raw.redo.filter(b => b && Array.isArray(b.records) && b.records.length) : [];
-    } else {
-      this.undoStack = [];
-      this.redoStack = [];
-    }
+        : entry));
+    } else if (raw && Array.isArray(raw.undo) && Array.isArray(raw.redo)) {
+      this.undoStack = keep(raw.undo); this.redoStack = keep(raw.redo);
+    } else if (raw !== null) this.readOnly = this.storeSuspect = true; // null: missing or already flagged by readJson
   }
 
   // ref: for a worktree an agent just made, the commit it started from.
@@ -259,10 +272,14 @@ class Tracker extends EventEmitter {
       const inside = await this.git(['rev-parse', '--is-inside-work-tree']);
       this.isRepo = !!inside && inside.trim() === 'true';
       const head = await this.gitHead();
-      let saved = null;
-      try { saved = JSON.parse(await fs.readFile(path.join(this.storeDir, 'index.json'), 'utf8')); } catch { /* first run */ }
+      // A missing file is a first run. One that is there but unreadable means the store cannot be trusted.
+      const readJson = async name => {
+        try { return JSON.parse(await fs.readFile(path.join(this.storeDir, name), 'utf8')); } catch (e) { if (e.code !== 'ENOENT') this.readOnly = this.storeSuspect = true; return null; }
+      };
+      const saved = await readJson('index.json');
       const names = await this.list();
-      if (!saved || saved.root !== this.root) {
+      if (saved && saved.root === this.root && !Array.isArray(saved.files)) this.readOnly = this.storeSuspect = true;
+      if (!saved || saved.root !== this.root || !Array.isArray(saved.files)) {
         this.head = head;
         this.since = since || begun;
         let total = 0;
@@ -275,6 +292,9 @@ class Tracker extends EventEmitter {
         await this.recordIgnored();
         if (ref) await this.rewind(ref);
         this.dirty = true;
+        // Undo history on disk was not read here, so what it holds must stay.
+        if (await fs.access(path.join(this.storeDir, 'undo.json')).then(() => true, () => false)) this.storeSuspect = true;
+        this.loaded = true;
       } else {
         this.index = new Map(saved.files);
         this.head = saved.head;
@@ -297,7 +317,8 @@ class Tracker extends EventEmitter {
           if (await fs.access(this.objPath(e.sha)).then(() => true, () => false)) continue;
           this.index.delete(p); this.others.set(p, await this.sig(p) || ''); this.dirty = true;
         }
-        try { this.loadUndoData(JSON.parse(await fs.readFile(path.join(this.storeDir, 'undo.json'), 'utf8'))); } catch { this.undoStack = []; this.redoStack = []; }
+        this.loadUndoData(await readJson('undo.json'));
+        this.loaded = true;
         await this.prune();
         const was = new Set(this.times.keys());
         this.restoring = true;
@@ -330,24 +351,88 @@ class Tracker extends EventEmitter {
       if (this.current.has(p)) { this.times.set(p, Date.now()); this.edits.set(p, 1); }
     }
   }
-  // Remove stored copies nothing points to any more (preserving undo & redo refs).
-  async prune() {
-    const used = new Set([...this.index.values()].map(e => e.sha));
+  // Every stored copy that is safe to look at: plain files with a snapshot name, in
+  // real folders. Anything else in the store (symlinks, strangers) is left alone.
+  async objects() {
+    const dir = path.join(this.storeDir, 'objects'), out = [];
+    const top = await fs.lstat(dir).catch(() => null);
+    if (!top || !top.isDirectory()) return out;
+    for (const a of await fs.readdir(dir).catch(() => [])) {
+      const sub = path.join(dir, a), st = /^[0-9a-f]{2}$/.test(a) ? await fs.lstat(sub).catch(() => null) : null;
+      if (!st || !st.isDirectory()) continue;
+      for (const b of await fs.readdir(sub).catch(() => [])) {
+        if (!/^[0-9a-f]{38}(\.tmp)?$/.test(b)) continue;
+        const file = path.join(sub, b), fst = await fs.lstat(file).catch(() => null);
+        if (fst && fst.isFile()) out.push({ sha: a + b.slice(0, 38), file, size: fst.size, tmp: b.length > 38 });
+      }
+    }
+    return out;
+  }
+  // Copies the accepted baselines need, and copies only undo/redo need.
+  refs() {
+    const accepted = new Set([...this.index.values()].map(e => e.sha)), history = new Set();
     for (const stack of [this.undoStack, this.redoStack]) {
       for (const batch of stack) {
         for (const r of batch.records || []) {
-          for (const k of ['beforeBaseSha', 'beforeCurSha', 'afterBaseSha', 'afterCurSha']) {
-            if (r[k]) used.add(r[k]);
-          }
+          for (const k of ['beforeBaseSha', 'beforeCurSha', 'afterBaseSha', 'afterCurSha']) if (r[k] && !accepted.has(r[k])) history.add(r[k]);
         }
       }
     }
-    const dir = path.join(this.storeDir, 'objects');
-    for (const a of await fs.readdir(dir).catch(() => [])) {
-      for (const b of await fs.readdir(path.join(dir, a)).catch(() => [])) {
-        if (!used.has(a + b)) await fs.unlink(path.join(dir, a, b)).catch(() => {});
-      }
+    return { accepted, history };
+  }
+  get safe() { return this.loaded && !this.storeSuspect; }
+  // Remove stored copies nothing points to any more (preserving undo & redo refs).
+  // Only call inside run(): a copy being written is not yet referenced.
+  async prune() {
+    const out = { removed: 0, bytes: 0, errors: [] };
+    if (!this.safe) return { ...out, skipped: true };
+    const { accepted, history } = this.refs();
+    for (const o of await this.objects()) {
+      if (!o.tmp && (accepted.has(o.sha) || history.has(o.sha))) continue;
+      await fs.unlink(o.file).then(() => { out.removed++; out.bytes += o.size; }, e => { if (e.code !== 'ENOENT') out.errors.push(`${o.file}: ${e.message}`); });
     }
+    this.obsolete = out.errors.length > 0;
+    return out;
+  }
+  // What the store holds, split by what keeps each copy alive.
+  usage() {
+    return this.run(async () => {
+      const count = () => ({ count: 0, bytes: 0 });
+      const u = { accepted: count(), history: count(), unused: count(), skipped: !this.safe };
+      const sum = stack => stack.reduce((a, b) => a + (b.records || []).reduce((x, r) => x + (r.n || 1), 0), 0);
+      Object.assign(u, {
+        batches: this.undoStack.length + this.redoStack.length, decisions: sum(this.undoStack) + sum(this.redoStack),
+        notes: this.notes.length, pending: this.current.size, deferred: this.deferred.size, ignored: this.ignored.size,
+      });
+      if (u.skipped) return u;
+      const { accepted, history } = this.refs();
+      for (const o of await this.objects()) {
+        const k = !o.tmp && accepted.has(o.sha) ? u.accepted : !o.tmp && history.has(o.sha) ? u.history : u.unused;
+        k.count++; k.bytes += o.size;
+      }
+      return u;
+    });
+  }
+  cleanUnused() { return this.run(() => this.prune()); }
+  // Forget undo and redo. Pending changes, accepted copies, notes and the rest stay.
+  clearHistory() {
+    return this.run(async () => {
+      if (!this.safe) return { skipped: true, batches: 0, removed: 0, bytes: 0, errors: [] };
+      const old = { undo: this.undoStack, redo: this.redoStack, stats: this.stats, decided: this.decided };
+      this.undoStack = []; this.redoStack = []; this.stats = freshStats(); this.decided = 0;
+      try {
+        await this.saveUndo();
+        this.dirty = true;
+        await this.save();
+      } catch (e) { // nothing is deleted unless the empty history is safely on disk
+        this.undoStack = old.undo; this.redoStack = old.redo; this.stats = old.stats; this.decided = old.decided;
+        throw e;
+      }
+      this.obsolete = true;
+      const r = await this.prune();
+      this.emit('change');
+      return { batches: old.undo.length + old.redo.length, ...r };
+    });
   }
 
   // Files a branch switch, pull, merge or reset moved. A plain commit leaves
@@ -584,15 +669,35 @@ class Tracker extends EventEmitter {
   has(p) { return this.current.has(p); }
   async hunks(p) {
     if (!this.current.has(p)) return [];
+    const seen = this.reviewed.get(p);
+    if (seen && seen.sha === this.index.get(p)?.sha && seen.current === this.current.get(p)) return seen.hunks.map(h => ({ ...h }));
     return diff(await this.base(p) ?? '', this.current.get(p) ?? '');
+  }
+  // The accepted text of p and what it was read against, or null if either side keeps moving.
+  async steadyBase(p) {
+    for (let tries = 0; tries < 2 && this.current.has(p); tries++) {
+      const sha = this.index.get(p)?.sha, current = this.current.get(p);
+      let text;
+      try { text = await this.base(p) ?? ''; }
+      catch (e) {
+        if (e.code !== 'ENOENT' || sha === this.index.get(p)?.sha) throw e; // only a replaced copy may be gone
+        continue;
+      }
+      if (sha === this.index.get(p)?.sha && current === this.current.get(p)) return { sha, current, text };
+    }
+    return null;
   }
   pendingPaths() { return [...this.current.keys()].sort(); }
   async pending() {
-    const out = [];
+    const out = [], reviewed = new Map();
     for (const p of this.pendingPaths()) {
-      const baseText = await this.base(p) ?? '';
-      const curText = this.current.get(p) ?? '';
+      const seen = await this.steadyBase(p);
+      const baseText = seen ? seen.text : this.current.has(p) ? await this.base(p) ?? '' : '';
+      if (!this.current.has(p)) continue; // decided while its copy was read
+      const current = seen ? seen.current : this.current.get(p); // the text the copy was read against
+      const curText = current ?? '';
       const hs = diff(baseText, curText);
+      if (seen) reviewed.set(p, { sha: seen.sha, current, hunks: hs.map(h => ({ ...h })) });
       const totalLines = lineCount(baseText || curText);
       out.push({
         path: p,
@@ -603,12 +708,13 @@ class Tracker extends EventEmitter {
         committed: this.committed.get(p) || null,
         deferred: this.deferred.has(p),
         totalLines,
-        text: this.current.get(p) === null ? baseText : curText,
+        text: current === null ? baseText : curText,
         hunks: hs,
         added: hs.reduce((a, h) => a + lineCount(h.newText), 0),
         removed: hs.reduce((a, h) => a + lineCount(h.oldText), 0),
       });
     }
+    this.reviewed = reviewed;
     return out;
   }
 
@@ -642,11 +748,14 @@ class Tracker extends EventEmitter {
     const prevTime = this.times.get(p) || 0;
     const isSel = !!(keyOrOpt && keyOrOpt.selection);
     const key = isSel ? null : keyOrOpt;
+    const h = key && findHunk(diff(before.base ?? '', before.cur ?? ''), key);
+    if (key && !h) return null; // not the change that was on screen, also when the whole file is new or gone
     let n = 1, added = 0, removed = 0;
 
     if (isSel) {
-      const { start, end, side = 'modified' } = keyOrOpt.selection;
-      const baseText = before.base ?? '', curText = before.cur ?? '';
+      const { start, end, side = 'modified', seen } = keyOrOpt.selection;
+      const baseText = before.base ?? '', curText = before.cur ?? '', plain = t => t.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+      if (seen !== undefined && plain(seen) !== plain(side === 'original' ? baseText : curText)) return null; // the selected line numbers belong to older text
       const beforeHs = diff(baseText, curText);
       const res = action === 'accept'
         ? acceptLines(baseText, curText, start, end, side)
@@ -671,8 +780,6 @@ class Tracker extends EventEmitter {
       removed = Math.max(0, bRem - aRem);
       n = Math.max(1, res.changed);
     } else if (key && kind === 'modified') {
-      const h = findHunk(diff(before.base, before.cur), key);
-      if (!h) return null;
       if (action === 'accept') after.base = acceptHunk(before.base, h);
       else after.cur = rejectHunk(before.cur, h);
       added = lineCount(h.newText);
@@ -761,6 +868,7 @@ class Tracker extends EventEmitter {
           records,
         };
         this.undoStack.push(batch);
+        if (this.redoStack.length) this.obsolete = true;
         this.redoStack = [];
         this.decided += records.reduce((a, r) => a + (r.n || 1), 0);
         this.applyStatsDelta(records, 1, batch.riskCaught);
@@ -796,13 +904,21 @@ class Tracker extends EventEmitter {
         ? this.undoStack.findIndex(b => b.id === batchId)
         : this.undoStack.length - 1;
       if (idx < 0) return { count: 0, errors: [] };
-      const [batch] = this.undoStack.splice(idx, 1);
+      const batch = this.undoStack[idx];
       const errors = [], undone = [];
+      // Going back past a later decision would quietly drop it, and undoing that one next would accept this one again.
+      // Refuse the whole batch: undoing only part of it would leave the rest with no way back.
+      for (const r of new Map(batch.records.map(x => [x.path, x])).values()) {
+        const { after } = await this.resolveRecord(r).catch(() => ({})); // a missing copy is reported below
+        const now = after && await this.read(r.path);
+        if (now !== undefined && (now && now.text) === after.cur && await this.base(r.path) !== after.base) errors.push(`${r.path} has a later decision. Undo that one first.`);
+      }
+      if (errors.length) return { count: 0, errors, label: batch.label };
       for (const r of [...batch.records].reverse()) {
         try {
           const { before, after } = await this.resolveRecord(r);
           const now = await this.read(r.path);
-          if (now === undefined || (now && now.text) !== after.cur) throw new Error(`${r.path} changed since, so it was left alone.`);
+          if (now === undefined || (now && now.text) !== after.cur) throw new Error(`${r.path} changed since, so it was left alone. Pick an earlier decision from the history list to undo that instead.`);
           if (before.cur !== after.cur) await this.put(r.path, before.cur, after.cur, r.mode);
           await this.setBase(r.path, before.base, r.mode);
           this.note(r.path, before.cur);
@@ -811,10 +927,11 @@ class Tracker extends EventEmitter {
           undone.push(r);
         } catch (e) { errors.push(e.message); }
       }
-      if (undone.length) {
-        this.applyStatsDelta(undone, -1, batch.riskCaught || 0);
-        this.redoStack.push({ ...batch, records: undone.reverse() });
-      }
+      if (!undone.length) return { count: 0, errors, label: batch.label }; // nothing moved: the batch stays where it was
+      this.undoStack.splice(idx, 1);
+      this.obsolete = true;
+      this.applyStatsDelta(undone, -1, batch.riskCaught || 0);
+      this.redoStack.push({ ...batch, records: undone.reverse() });
       this.dirty = true;
       await this.saveUndo();
       await this.done();
@@ -828,7 +945,7 @@ class Tracker extends EventEmitter {
         ? this.redoStack.findIndex(b => b.id === batchId)
         : this.redoStack.length - 1;
       if (idx < 0) return { count: 0, errors: [] };
-      const [batch] = this.redoStack.splice(idx, 1);
+      const batch = this.redoStack[idx];
       const errors = [], redone = [];
       for (const r of batch.records) {
         try {
@@ -845,10 +962,11 @@ class Tracker extends EventEmitter {
           redone.push(r);
         } catch (e) { errors.push(e.message); }
       }
-      if (redone.length) {
-        this.applyStatsDelta(redone, 1, batch.riskCaught || 0);
-        this.undoStack.push({ ...batch, records: redone });
-      }
+      if (!redone.length) return { count: 0, errors, label: batch.label };
+      this.redoStack.splice(idx, 1);
+      this.obsolete = true;
+      this.applyStatsDelta(redone, 1, batch.riskCaught || 0);
+      this.undoStack.push({ ...batch, records: redone });
       this.dirty = true;
       await this.saveUndo();
       await this.done();

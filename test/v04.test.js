@@ -1,11 +1,11 @@
 'use strict';
 const test = require('node:test'), assert = require('node:assert');
 const fs = require('fs'), os = require('os'), path = require('path'), { execFileSync } = require('child_process');
-const { diff, acceptLines, rejectLines } = require('../src/diff');
+const { diff, acceptLines, rejectLines, hunkKey } = require('../src/diff');
 const { riskReport, categorize, formatFeedbackPrompt } = require('../src/summary');
 const { annotateHunks, scanSymbols } = require('../src/symbols');
 const { Tracker } = require('../src/tracker');
-const { client } = require('../src/sidebar');
+const { pageScript } = require('../src/sidebar');
 
 const tmp = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'art-v04-')));
 const git = (root, ...a) => execFileSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...a], { stdio: 'pipe' }).toString();
@@ -180,11 +180,11 @@ test('sidebar: expands hunks, filters, toggles tree view, formats time=0 as Earl
   const doc = {
     activeElement: null,
     getElementById: id => id === 'root' ? root : root.all().find(n => n.id === id),
-    createElement: t => new N(t),
+    createElement: t => new N(t), createElementNS: (ns, t) => new N(t),
     querySelector: () => root.all().find(n => n.className === 'name'),
     querySelectorAll: q => root.all().filter(n => q === 'button' ? n.tag === 'button' : n.tag === 'details' && n.open),
   };
-  new Function('document', 'window', 'acquireVsCodeApi', `(${client})()`)(doc, { addEventListener: (k, f) => { handler = f; } }, () => ({ postMessage: m => sent.push(m) }));
+  new Function('document', 'window', 'acquireVsCodeApi', pageScript())(doc, { addEventListener: (k, f) => { handler = f; } }, () => ({ postMessage: m => sent.push(m) }));
   const click = key => root.all().find(n => n.dataset.key === key).onclick();
 
   handler({
@@ -211,7 +211,7 @@ test('sidebar: expands hunks, filters, toggles tree view, formats time=0 as Earl
   assert.match(text, /Earlier, 1 file/);
   assert.match(text, /commit abc1234/);
   assert.match(text, /3x/);
-  assert.match(text, /HIGH · check/);
+  assert.match(text, /HIGH · DROP TABLE/);
   assert.match(text, /Rejection feedback/);
 
   // Expand hunks -> click hunk accept -> click redo -> click adopt -> click copyFeedback
@@ -227,10 +227,19 @@ test('sidebar: expands hunks, filters, toggles tree view, formats time=0 as Earl
   handler({
     data: {
       decided: 5, total: 5, tracking: true, canUndo: true, canRedo: false,
-      recap: { accepted: 4, rejected: 1, addedKept: 40, addedReverted: 10, risksCaught: 1, notesCount: 1 },
+      recap: { filesReviewed: 5, accepted: 4, rejected: 1, notesCount: 1, flaggedInspected: 2, openChecks: 3, testFilesChanged: 1, addedKept: 40, addedReverted: 10, risksCaught: 1 },
       notices: [], ignored: [], notes: [], history: [], groups: [],
     },
   });
   assert.match(root.textContent, /Review complete/);
-  assert.match(root.textContent, /4 accepted \(80%\), 1 rejected/);
+  assert.match(root.textContent, /5 files reviewed · 4 changes accepted · 1 change rejected · 1 feedback note/);
+  assert.match(root.textContent, /3 suggested checks still open/);
+  click('manageStorage|');
+  assert.equal(sent.at(-1).type, 'manageStorage');
+});
+
+test('annotated keys are the per-hunk keys, also for identical changes', () => {
+  const after = 'a\nB\nc\na\nB\nc\nd\nE\n';
+  const hs = diff('a\nb\nc\na\nb\nc\nd\ne\n', after);
+  assert.deepEqual(annotateHunks(hs, after).map(a => a.key), hs.map(h => hunkKey(h, hs)));
 });

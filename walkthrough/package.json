@@ -1,0 +1,14 @@
+{
+  "name": "vetted-walkthrough-runtime",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Embedded walkthrough engine for Vetted.",
+  "workspaces": [
+    "extension"
+  ],
+  "scripts": {
+    "build": "npm run build -w extension",
+    "typecheck": "npm run typecheck -w extension",
+    "test": "npm test -w extension"
+  }
+}

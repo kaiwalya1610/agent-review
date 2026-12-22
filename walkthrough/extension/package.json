@@ -1,0 +1,21 @@
+{
+  "name": "vetted-walkthrough-extension",
+  "private": true,
+  "version": "0.2.0",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "scripts": {
+    "build": "esbuild src/embedded.ts --bundle --platform=node --format=cjs --target=node20 --external:vscode --outfile=../../dist/walkthrough.cjs",
+    "typecheck": "tsc --noEmit",
+    "test": "esbuild test/*.test.ts --bundle --platform=node --format=esm --target=node20 --outdir=out-test --out-extension:.js=.mjs --alias:vscode=./test/vscode-stub.ts --log-level=warning && node --test out-test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/vscode": "~1.90.0",
+    "@vscode/vsce": "^3.6.0",
+    "esbuild": "^0.28.0",
+    "typescript": "^5.9.0"
+  }
+}

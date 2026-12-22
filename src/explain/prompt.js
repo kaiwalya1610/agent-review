@@ -5,14 +5,14 @@ const MAX_PROMPT_CHARS = 24000;
 const CUT = '[cut]';
 
 const DEFAULT_INSTRUCTIONS = [
-  'Do not modify any files. Explain this change in simple, plain terms so I can review it:',
+  'Do not modify any files. Explain this change in simple, plain terms so I can review it. Combine related headings when that reads better.',
   '',
-  '1. **Why it is here:** Explain why this specific code/function exists here. If the reason cannot be confirmed from the codebase, say "Unclear from the code".',
-  '2. **What it does:** Walk through what this change does in plain language.',
-  '3. **Role in the overall changes:** Explain how this piece fits into the broader changes in this file/repo and what calls or depends on it.',
-  '4. **Dry run:** Trace a small, concrete example input step by step (showing before vs. after if modified).',
-  '5. **Visual flow (if helpful):** Include a short ASCII or Mermaid flowchart/diagram if branching, state transitions, or data flow are non-trivial.',
-  '6. **Watch out for:** Call out edge cases, subtle side effects, or risks (or say "Nothing notable").',
+  '1. **Why it is here:** Give the reason only if the code supports it, otherwise say "Unclear from the code".',
+  '2. **What it does:** State the behavior directly, before and after.',
+  '3. **Role in the overall changes:** Name only the callers or dependents that matter here.',
+  '4. **Dry run:** Trace one small example input that tells the old and new behavior apart.',
+  '5. **Visual flow (if helpful):** Add a short ASCII or Mermaid diagram only when branching, state or data flow is hard to follow without it.',
+  '6. **Watch out for:** Only edge cases or risks the code shows, or say "Nothing notable".',
 ].join('\n');
 
 function linesOf(text) {

@@ -4,13 +4,17 @@ Accept or reject changes made by any coding agent (Claude Code, Antigravity, Cod
 
 ## Highlights
 
+- **Stay on Par:** Agents write faster than anyone can read. Vetted shows what each change means, why your agent made it, and which of the changes you accepted are still fuzzy (see [Stay on par](#stay-on-par)).
 - **Granular Inline Control:** Accept or reject a whole file, a single hunk, or just the lines you select (`Alt+Enter` / `Alt+Shift+Enter`). Works on added (green) and removed (red) lines, as well as newly created and deleted files.
 - **Full Undo & Redo:** SHA-backed undo and redo history (up to 150 steps across reloads), ordered chronologically across your main repo, nested repos, and git worktrees, with selective per-decision undo in the sidebar.
 - **Symbol & Tiered Risk Insights:** Expand any file in the sidebar to see its enclosing functions, classes, or headings, proportional diff size, edit churn, git commit badges, and tiered risk flags (`HIGH` security/destructive, `MED` deps/schema/large rewrites, and hygiene leftovers).
-- **Why? Explanations:** Click **Why?** on any change (CodeLens, hover, right-click, or the sidebar's **Why** button / `w`) to open Cursor's chat pane (`Cmd+L`) prefilled with a structured prompt and the change's code + context. Press Enter to ask whatever model you have selected there — no separate sign-in or background API calls.
+- **Why? Pictures:** Click **Why?** on any change (CodeLens, hover, right-click, or the sidebar's **Why** button / `w`) to see what it does in the sidebar: for a changed number in a comparison, before and after results for an example value you can edit, with presets, a three-range strip and a table. The picture is worked out locally from the lines. The written explanation beside it comes from AI once you approve it (see [AI explanations](#ai-explanations)). **Ask in chat** opens Cursor's chat pane (`Cmd+L`) prefilled with a structured prompt and the change's code + context; press Enter to ask whatever model you have selected there.
 - **Close the Loop with Your Agent:** Use **Reject with Note** on any hunk or file, then click **Copy prompt for agent** to get a clean Markdown summary with exact file paths, line ranges, symbols, and reasons to paste straight into Claude Code or Antigravity.
 - **Clear Inline Actions:** The change under your cursor gets a coloured edge plus green **Accept** and red **Reject** hints with their shortcuts; hover it for clickable coloured buttons. CodeLens actions carry icons and shortcut hints. Colours are themeable (`agentReview.acceptBackground`, `agentReview.rejectBackground`, `agentReview.focusedChangeBorder`, …) and the hints can be turned off with `agentReview.showActionHints`.
-- **Fast Review Flow:** Sticky segmented progress bar (accepted vs rejected), live agent-writing banner, search and category/risk filter pills, Timeline vs Folder Tree view, batch/folder accept and reject, Defer/Pin for later, keyboard flow mode (`j`/`k`, `a`/`x`/`n`/`d`, `u`/`r`, `/`, `?`), and a Review Complete recap card.
+- **Review Strip:** One bar for every waiting change, riskiest first: height is size, colour is risk, and the line underneath fills green and red as you decide. Click a bar to open that change.
+- **Explained Before You Ask:** The sidebar opens on the riskiest change with its code and a local explanation. **Ask walkthrough** (`2`) opens the relevant files and explains each highlighted range inside the editor.
+- **Insights:** Progress, risk, size, kind and pace of the review as charts (`3`), each with a one-line summary and a table, plus a map of which changed files use each other.
+- **Fast Review Flow:** Live agent-writing banner, search and category/risk filters, three list views (time, folder, sortable table with column choice and row selection), Defer/Pin for later, keyboard flow mode (`j`/`k`, `a`/`x`/`n`/`d`, `u`/`r`, `/`, `?`), and a Review Complete recap card.
 
 ## Keyboard Shortcuts
 
@@ -22,7 +26,7 @@ Accept or reject changes made by any coding agent (Claude Code, Antigravity, Cod
 
 ## How Tracking Works
 
-It covers every local project you open (filter live with `agentReview.onlyFolders`), nested git repositories, and git worktrees where agents often work. Copies of your text files and SHA-referenced undo/redo history stay strictly in workspace storage on this machine (`0600` permissions). Nothing is sent anywhere.
+It covers every local project you open (filter live with `agentReview.onlyFolders`), nested git repositories, and git worktrees where agents often work. Copies of your text files and SHA-referenced undo/redo history stay strictly in workspace storage on this machine (`0600` permissions). Nothing is sent anywhere unless you approve [AI explanations](#ai-explanations), which send the change you are looking at and the next one in review order, with known secrets removed.
 
 To start over, run **Vetted: Reset Review History** (or pick it from the status-bar menu): whatever is on disk becomes the new accepted copy, and undo history and rejection notes are cleared. Stored copies for folders that no longer exist, such as removed worktrees, are deleted automatically when the extension starts.
 
@@ -32,9 +36,11 @@ Anything written to disk outside the editor counts as an agent change. Edits sav
 
 ## Why? Explanations
 
-**Where to click:** the **Why?** CodeLens above a change, the **Why?** link in its hover, **Explain This Change (Why?)** in the right-click menu, or **Why** on a change in the sidebar (`w` for the selected file's first change).
+**Why? (the local picture).** Click the **Why?** CodeLens above a change, the **Why?** link in its hover, **Why? Show What This Changes** in the right-click menu, **Why** on a change in the sidebar, or press `w` on the change card or on a picked file in the list (a file with several changes asks which one). The sidebar shows the change with its old and new check side by side. When a number in a comparison like `amount >= 1000` became `amount >= 500`, type a value or press a preset to see which versions it passes; Reset returns to the example. Anything it cannot read as a plain numeric comparison shows the exact lines instead of a guess. **Show source** opens the accepted or current side at the right line, and **Show exact diff** opens the diff. This local picture is computed on your machine and sends nothing.
 
-**How it works:** clicking **Why?** opens Cursor's native chat pane (`workbench.action.chat.open` / `Cmd+L`) with a structured prompt and the change prefilled (without auto-submitting, so you can review or edit before pressing Enter). If the chat command is unavailable (for example in plain VS Code), it copies the prompt to your clipboard so you can paste it into any agent chat.
+**Ask in chat.** The **Ask in chat** link in the hover, **Ask in Chat About This Change** in the right-click menu and the card's **Ask in chat** button keep the previous behaviour described below.
+
+**How Ask in chat works:** it opens Cursor's native chat pane (`workbench.action.chat.open` / `Cmd+L`) with a structured prompt and the change prefilled (without auto-submitting, so you can review or edit before pressing Enter). If the chat command is unavailable (for example in plain VS Code), it copies the prompt to your clipboard so you can paste it into any agent chat.
 
 **Default prompt asks the agent to cover:**
 1. Why this specific function/code is here
@@ -53,9 +59,58 @@ Anything written to disk outside the editor counts as an agent change. Edits sav
 
 Zero external runtime dependencies.
 
+## Stay on par
+
+Accepting a change takes one key. Understanding it is easy to skip. These parts help you keep up, and none of them ever holds back **Accept**.
+
+- **Read it beside the code.** Once a change is explained, the **Why?** label above it becomes the answer in a few words, and hovering shows more. **Read here** (or **Read in editor** in the sidebar) opens the explanation under the change and follows you to the next one until you close it.
+- **Why, from your agent.** A diff shows what changed, not why. In the **AI** tab, press **Copy instructions for your agent** and paste them into `CLAUDE.md`, `AGENTS.md` or your agent's rules. The agent then adds one line per edit to `.vetted/why.jsonl`, and Vetted shows it on the change that contains exactly that line. When nothing matches, it shows nothing. The file is written by your agent, so read it as a claim, not proof.
+- **Step through it.** The worked example plays one step at a time and stops before the step that matters, so you can work it out first. **Show all** is remembered.
+- **Boss fight.** One to three questions about the change. See [AI explanations](#ai-explanations).
+- **Rematch.** When you accept an explained change without getting its question right, Vetted keeps that question. The recap lists what you got and what is still fuzzy, and **Rematch** asks again, also while you wait for your agent. Changes you accepted without opening are counted as unread.
+
+The reasons and your answers stay on this machine and are never sent to a provider. Vetted keeps up to 60 questions per workspace for 30 days. **Reset Review History** and **Clear decision history** remove them.
+
+## AI explanations
+
+Focus a change and an approved model reads it once. In that one answer it decides whether the change needs explaining and, if so, says what is different, why it matters, and traces a small example through the changed lines. Large changes show which lines the model saw.
+
+Small edits stay quiet. Docs, comments, formatting and routine flag toggles get no explanation and no quiz, only the diff, the risks and your controls. Size does not decide: turning off a permission check is one line and is explained. The model can misjudge this, so a quiet change is not a safe change. **Ask walkthrough** always answers.
+
+**Boss fight** asks up to three multiple-choice questions about the diff. Pick an answer to see the model’s explanation and your score. Your answers stay on this machine and never accept or reject a change. The answer key comes from the model and can be wrong. Without AI, the local explanation and exact diff still work.
+
+- **Default provider & fallback chain:** Open the **AI** tab (`4`) — or run **Vetted: Configure AI Providers & Fallback** — to pick a default provider, reorder the fallback order, and turn providers on or off:
+  - **Antigravity (`agy`)** — runs in `--mode plan --sandbox --disable-slash-commands` in an empty temporary folder (note: read tools cannot be fully disabled).
+  - **Codex (`codex`)** — runs `codex exec --sandbox read-only --ephemeral --ignore-user-config --skip-git-repo-check --no-subagents` in an empty temporary folder, reading the prompt on stdin (note: read access cannot be fully disabled).
+  - **Claude Code (`claude`)** — runs with `--safe-mode --tools "" --strict-mcp-config --no-session-persistence` in an empty temporary folder.
+  - **OpenAI-compatible API** — quick presets for OpenAI, OpenRouter, Ollama, and LM Studio (or any custom HTTPS / loopback HTTP `/v1/chat/completions` URL), with API keys stored only in VS Code SecretStorage and per-workspace authorization.
+  - **Editor model** — uses VS Code / Cursor's built-in `vscode.lm` API.
+- **Automatic fallback:** When fallback is enabled, if the default provider is unavailable, not signed in, rate-limited, times out, or errors, Vetted tries the next **enabled** provider in your order and shows which provider answered and why it fell back.
+- **Connection test:** Each provider's **Test** button sends a tiny synthetic JSON check with zero project code (in trusted workspaces only).
+- **One approval:** Nothing is sent until you enable a provider or approve the one-time offer. With no providers configured yet, Vetted offers an installed CLI once and includes **Choose provider…** to open the **AI** tab.
+- **What is sent.** The changed lines you are looking at, small edits included, (old and new side, with the line numbers) plus your question, to the active provider only. Known secrets are redacted first, and `.env`, key, and credential files are never sent.
+- **What is sent in Whole project.** Your question and a list of file names with their line counts and main declarations (about 40 KB at most), then only the files the provider asks for from that list: up to 10 files, 1,200 lines and 64 KB in all, in at most three requests. Secret files, git-ignored files, generated or vendored folders, links and binary files are never listed or read. The provider never reads your disk itself.
+- **Prefetch.** After an explanation is ready, Vetted explains the next change in review order in the background (one at a time), so it is ready when you get there. Small edits are checked the same way.
+- **Turn it off.** Toggle any provider off in the **AI** tab, set `agentReview.explain.automatic` to `false`, or decline the offer. A declined offer is not shown again automatically.
+
+## Explore & Integrated Walkthroughs
+
+Vetted's sidebar has four tabs: **Inbox** (`1`), **Ask walkthrough** (`2`), **Insights** (`3`), and **AI** (`4`).
+
+Choose **Ask walkthrough** on a change, ask about a symbol in the sidebar, or select code and run **Vetted: Explore Selected Code** followed by **Walk through selection**. An approved AI provider supplies the explanations. The tour runs inside Vetted without an MCP server or a separate extension.
+
+- The editor opens at the first stop. Read the explanation beside the highlighted code and use **Next** or **Previous** to follow the example across files. Click the file and line in the sidebar to return to the current stop.
+- Use **Ctrl+Alt+Right** or **Ctrl+Alt+Left** to move between stops. **Ctrl+Alt+Backspace** ends the tour and clears the highlights. On macOS use Control and Option.
+- Expand **Full explanation and example** for the overview, diagram and quiz when available. When a provider omits usable line references, Vetted shows the supplied source excerpts with an overview.
+- Beside the question box, **This code** explains the selection or the change you are on. **Whole project** answers about any file of the project, including code committed long ago, with no pending change: the AI is given a map of the files, asks for the ones it needs, and you get the walkthrough in the order the code runs, a few lines at a time, across files. A selection or change you are on stays the first evidence. Follow-up questions keep the scope, and **Files read** under the answer lists what was sent; click one to open it at those lines.
+- The highlighted path is an explanation of the code. Vetted does not run the example. If the source changes, select the updated code and ask again.
+
 ## Development & Packaging
 
 ```bash
+npm run build
+npm run test:walkthrough
 npm test
+npm run test:all
 npm run package
 ```

@@ -54,7 +54,7 @@ test('extension activates, announces once, and drives commands including undo/re
     global.__ar.make = (root2, store2) => { const x = new r.constructor({ subscriptions: [], storageUri: uri(store2) }); return x; };
     global.__ar.vs = vs;
     assert.equal(ctx['agentReview.active'], false);
-    assert.equal(Object.keys(cmds).length, 25);
+    assert.equal(Object.keys(cmds).length, 37);
 
     const t = r.folders.get(root).tracker;
     for (const v of ['a\nB\nc\nd\n', 'a\nB\nC\nd\n']) { fs.writeFileSync(path.join(root, 'a.txt'), v); await t.changed(['a.txt']); await r.refreshing; }
@@ -165,10 +165,11 @@ test('stores of folders that no longer exist are swept, others kept', async () =
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'art-'))), store = path.join(dir, 'store'), live = path.join(dir, 'live');
   fs.mkdirSync(live);
   const put = (id, root) => { fs.mkdirSync(path.join(store, id, 'objects'), { recursive: true }); fs.writeFileSync(path.join(store, id, 'index.json'), JSON.stringify({ root })); };
-  put('gone', path.join(dir, 'deleted-worktree')); put('kept', live);
-  fs.mkdirSync(path.join(store, 'unreadable'));
+  const [gone, kept, unreadable] = ['a', 'b', 'c'].map(c => c.repeat(16));
+  put(gone, path.join(dir, 'deleted-worktree')); put(kept, live);
+  fs.mkdirSync(path.join(store, unreadable));
   await global.__ar.make(live, store).sweepStores();
-  assert.deepEqual(fs.readdirSync(store).sort(), ['kept', 'unreadable']);
+  assert.deepEqual(fs.readdirSync(store).sort(), [kept, unreadable]);
 });
 
 test('reset review history re-baselines the project and clears undo and notes', async () => {
@@ -182,7 +183,7 @@ test('reset review history re-baselines the project and clears undo and notes', 
   try {
     vs.window.showWarningMessage = async (m, o, b) => { asked = `${m} ${o.detail}`; return undefined; };
     await r.resetHistory(); assert.equal(r.summary.length, 1); // cancelled: nothing changes
-    assert.match(asked, /1 undecided file will be kept/);
+    assert.match(asked, /1 undecided file will be marked as accepted/);
     vs.window.showWarningMessage = async (m, o, b) => b;
     await r.resetHistory();
   } finally { vs.window.showWarningMessage = warn; }

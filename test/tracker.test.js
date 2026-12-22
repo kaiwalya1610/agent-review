@@ -2,6 +2,7 @@
 const test = require('node:test'), assert = require('node:assert');
 const fs = require('fs'), os = require('os'), path = require('path'), { execFileSync } = require('child_process');
 const { Tracker } = require('../src/tracker');
+const { diff } = require('../src/diff');
 
 async function setup(files, { git = false } = {}) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'art-')));
@@ -123,4 +124,87 @@ test('a user save seen by the watcher first is still the user\'s', async () => {
 test('the first keystroke of a user edit is not taken for a reload', async () => {
   const x = await setup({ 'a.txt': base });
   await x.t.reloaded('a.txt', 'm' + base); assert.ok(!x.t.has('a.txt'));
+});
+
+const spyBase = t => { const real = t.base.bind(t), spy = { n: 0 }; t.base = p => { spy.n++; return real(p); }; return spy; };
+const uncached = async (t, p) => t.has(p) ? diff(await t.base(p) ?? '', t.current.get(p) ?? '') : [];
+
+test('a pending scan and two unchanged hunk reads cost one baseline read, with isolated copies', async () => {
+  const x = await setup({ 'a.txt': base });
+  x.w('a.txt', base.replace('2', 'two').replace('7', 'seven')); await x.t.changed(['a.txt']);
+  const want = await uncached(x.t, 'a.txt'), spy = spyBase(x.t);
+  const [row] = await x.t.pending();
+  row.hunks[0].newText = 'mutated'; row.hunks.pop();
+  const one = await x.t.hunks('a.txt'); assert.deepEqual(one, want);
+  one[0].oldText = 'mutated'; one.pop();
+  assert.deepEqual(await x.t.hunks('a.txt'), want);
+  assert.equal(spy.n, 1);
+});
+test('cached hunks miss on any change of current text or baseline', async () => {
+  const x = await setup({ 'a.txt': '\uFEFFa\r\nb\r\n', 'gone.txt': 'g\n', 'keep.txt': 'k\n' });
+  const check = async (...paths) => { await x.t.pending(); for (const p of paths) assert.deepEqual(await x.t.hunks(p), await uncached(x.t, p), p); };
+  const stale = async (p, change) => { await x.t.pending(); await change(); assert.deepEqual(await x.t.hunks(p), await uncached(x.t, p), p); };
+  x.w('a.txt', '\uFEFFa\r\nB\r\n'); x.w('new.txt', ''); x.rm('gone.txt'); await x.t.changed(['a.txt', 'new.txt', 'gone.txt']);
+  await check('a.txt', 'new.txt', 'gone.txt');
+  await stale('a.txt', async () => { x.w('a.txt', '\uFEFFa\r\nC\r\n'); await x.t.changed(['a.txt']); }); // same length
+  await stale('a.txt', () => x.t.setBase('a.txt', 'other\n')); // baseline only
+  await stale('new.txt', async () => { x.w('new.txt', 'n\n'); await x.t.changed(['new.txt']); }); // empty creation, then text
+  await stale('gone.txt', async () => { x.w('gone.txt', ''); await x.t.changed(['gone.txt']); }); // deleted (null) to empty
+  await stale('a.txt', () => x.t.decide('accept', [{ path: 'a.txt' }]));
+  await stale('a.txt', () => x.t.undo());
+  await stale('a.txt', () => x.t.redo());
+  await x.t.undo();
+  await stale('a.txt', async () => { fs.renameSync(path.join(x.root, 'a.txt'), path.join(x.root, 'b.txt')); await x.t.userRenamed('a.txt', 'b.txt'); });
+  await x.t.decide('accept'); await x.t.pending();
+  assert.equal(x.t.reviewed.size, 0, 'removed paths are released by the next scan');
+});
+test('a scan retries a path that moves under its baseline read, and never caches an unsteady one', async () => {
+  const x = await setup({ 'a.txt': base });
+  x.w('a.txt', base.replace('2', 'two')); await x.t.changed(['a.txt']);
+  const real = x.t.base.bind(x.t);
+  let moves = 1, n = 0;
+  x.t.base = async p => { const text = await real(p); if (n++ < moves) x.t.current.set(p, `${base}${n}\n`); return text; };
+  let [row] = await x.t.pending();
+  assert.equal(row.text, `${base}1\n`); assert.equal(n, 2); assert.equal(x.t.reviewed.size, 1);
+  moves = Infinity;
+  [row] = await x.t.pending();
+  assert.equal(n, 5, 'two tries, then the uncached read'); assert.equal(row.text, `${base}5\n`); assert.equal(x.t.reviewed.size, 0);
+  x.t.base = async p => { const text = await real(p); x.t.current.delete(p); return text; };
+  assert.deepEqual(await x.t.pending(), []);
+});
+test('a scan recovers from a pruned baseline only when the baseline was replaced', async () => {
+  const x = await setup({ 'a.txt': base });
+  x.w('a.txt', base.replace('2', 'two')); await x.t.changed(['a.txt']);
+  const real = x.t.base.bind(x.t), gone = () => Object.assign(new Error('gone'), { code: 'ENOENT' });
+  let n = 0;
+  x.t.base = async p => { if (n++) return real(p); await x.t.setBase(p, 'replaced\n'); throw gone(); };
+  const [row] = await x.t.pending();
+  assert.equal(row.removed, 1); assert.equal(n, 2);
+  x.t.base = async () => { throw gone(); };
+  await assert.rejects(x.t.pending(), /gone/);
+});
+
+test('a scan builds its row and cache from one read of the text, even if it moves right after', async () => {
+  const x = await setup({ 'a.txt': base });
+  const first = base.replace('2', 'two');
+  x.w('a.txt', first); await x.t.changed(['a.txt']);
+  const real = x.t.steadyBase.bind(x.t);
+  x.t.steadyBase = async p => { const seen = await real(p); x.t.current.set(p, base.replace('7', 'seven')); return seen; };
+  const [row] = await x.t.pending();
+  assert.equal(row.text, first);
+  x.t.current.set('a.txt', first);
+  assert.deepEqual(await x.t.hunks('a.txt'), await uncached(x.t, 'a.txt'));
+});
+
+test("only Vetted's own two files are left out of .vetted", async () => {
+  for (const git of [false, true]) {
+    const own = ['.vetted/why.jsonl', '.vetted/.gitignore'], shown = ['.vetted/evil.sh', 'src/.vetted/why.jsonl'];
+    const first = await setup(Object.fromEntries([...own, ...shown].map(p => [p, '# old\n'])), { git });
+    assert.deepEqual([...first.t.index.keys()].sort(), shown.slice().sort(), `first scan, git ${git}`);
+    const x = await setup({ 'a.txt': 'a\n' }, { git });
+    for (const p of [...own, ...shown]) x.w(p, '# new\n');
+    await x.t.changed([...own, ...shown]);
+    assert.deepEqual(x.t.pendingPaths(), shown, `watcher, git ${git}`);
+    assert.deepEqual((await x.open()).pendingPaths(), shown, `restart, git ${git}`);
+  }
 });

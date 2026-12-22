@@ -20,6 +20,11 @@ test('prompt carries default instructions, path, 1-based lines, symbol, old and 
   );
 });
 
+test('default instructions ask for before and after and a distinguishing example, never a skip decision', () => {
+  for (const s of ['before and after', 'tells the old and new behavior apart', 'Combine related headings']) assert.ok(DEFAULT_INSTRUCTIONS.includes(s), s);
+  assert.doesNotMatch(DEFAULT_INSTRUCTIONS, /requiresExplanation|JSON/);
+});
+
 test('prompt uses custom instructions when provided and falls back to default when blank', () => {
   const custom = buildExplainPrompt({
     instructions: 'Be super concise.',

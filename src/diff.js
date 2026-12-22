@@ -213,15 +213,41 @@ function rebase(baseline, prev, next) {
   return out;
 }
 
+// What a button or key press remembers about the hunk it was drawn for.
+function hunkKey(h, hunks) {
+  const { oldText, newText, oldStart, newStart } = h;
+  return { oldText, newText, oldStart, newStart, twin: hunks.some(x => x !== h && x.oldText === oldText && x.newText === newText) };
+}
+
+// hunkKey for a whole list, without comparing every hunk with every other.
+function hunkKeys(hunks) {
+  const byOld = new Map();
+  const groups = hunks.map(h => {
+    const { oldText, newText } = h;
+    if (!byOld.has(oldText)) byOld.set(oldText, new Map());
+    const byNew = byOld.get(oldText);
+    if (!byNew.has(newText)) byNew.set(newText, { first: h, twin: false });
+    const group = byNew.get(newText);
+    if (group.first !== h) group.twin = true;
+    return group;
+  });
+  return hunks.map(({ oldText, newText, oldStart, newStart }, i) => ({ oldText, newText, oldStart, newStart, twin: groups[i].twin }));
+}
+
 // Find the hunk the user clicked, even if lines moved since it was drawn.
+// When identical changes exist now, or did when it was drawn, the text alone does not say which
+// one was meant: one side of it must still be where it was, or nothing is found.
+// An editor never shows a byte order mark, so a key made from its text has none.
 function findHunk(hunks, key) {
-  return hunks
-    .filter(h => h.oldText === key.oldText && h.newText === key.newText)
-    .sort((x, y) => Math.abs(x.newStart - key.newStart) - Math.abs(y.newStart - key.newStart))[0];
+  const plain = t => t.replace(/^\uFEFF/, '');
+  const same = hunks.filter(h => plain(h.oldText) === plain(key.oldText) && plain(h.newText) === plain(key.newText));
+  if (same.length === 1 && !key.twin) return same[0];
+  const there = same.filter(h => h.newStart === key.newStart || h.oldStart === key.oldStart);
+  return there.length === 1 ? there[0] : undefined;
 }
 
 function lineCount(text) {
   return text === '' ? 0 : text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
 }
 
-module.exports = { splitLines, diff, acceptHunk, rejectHunk, acceptLines, rejectLines, rebase, findHunk, lineCount };
+module.exports = { splitLines, diff, acceptHunk, rejectHunk, acceptLines, rejectLines, rebase, hunkKey, hunkKeys, findHunk, lineCount };

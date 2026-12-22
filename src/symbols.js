@@ -2,6 +2,8 @@
 // Lightweight local symbol extraction and hunk-to-symbol mapping.
 // Uses VS Code DocumentSymbols when available, with a zero-dependency regex fallback.
 
+const { hunkKeys } = require('./diff');
+
 const PATTERNS = [
   // JS / TS functions, classes, methods, arrow consts
   { re: /^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)/, kind: 'class' },
@@ -106,6 +108,8 @@ function annotateHunks(hunks, text, docSymbols = null, kind = 'modified') {
   const scanned = flat ? null : scanSymbols(text || '');
   const lineCount = s => s === '' ? 0 : s.split('\n').length - (s.endsWith('\n') ? 1 : 0);
 
+  const keys = hunkKeys(hunks);
+
   return hunks.map((h, index) => {
     const start = kind === 'deleted' ? h.oldStart : h.newStart;
     const end = kind === 'deleted' ? h.oldEnd : h.newEnd;
@@ -126,7 +130,7 @@ function annotateHunks(hunks, text, docSymbols = null, kind = 'modified') {
       added: lineCount(h.newText),
       removed: lineCount(h.oldText),
       preview: hunkPreview(h),
-      key: { oldText: h.oldText, newText: h.newText, newStart: h.newStart },
+      key: keys[index],
     };
   });
 }

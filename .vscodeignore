@@ -5,6 +5,8 @@
 .vscode-test/**
 docs/**
 test/**
+walkthrough/**
 *.vsix
+*.map
 node_modules/.package-lock.json
 media/logo.png

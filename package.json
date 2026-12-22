@@ -2,7 +2,7 @@
   "name": "vetted",
   "displayName": "Vetted: Review AI Agent Edits Inline",
   "description": "Accept or reject changes made by any coding agent, inside the file, with line-level control, risk insights, and undo/redo.",
-  "version": "0.6.0",
+  "version": "0.7.3",
   "publisher": "kaiwalya1610",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -49,8 +49,11 @@
     "virtualWorkspaces": false
   },
   "scripts": {
+    "build": "npm --prefix walkthrough run build",
     "test": "node --test 'test/*.test.js'",
-    "package": "npx --yes @vscode/vsce package"
+    "test:walkthrough": "npm --prefix walkthrough run typecheck && npm --prefix walkthrough test",
+    "test:all": "npm run build && npm run test:walkthrough && npm test && node --test test/bundle.test.js",
+    "package": "npm run build && npx --yes @vscode/vsce package"
   },
   "contributes": {
     "configuration": {
@@ -96,6 +99,25 @@
           "type": "boolean",
           "default": true,
           "description": "Highlight the change under the cursor and show coloured Accept / Reject hints at the end of its first line."
+        },
+        "agentReview.autoCleanup": {
+          "type": "boolean",
+          "default": true,
+          "description": "Remove snapshot copies no longer needed by pending changes or undo/redo, after a minute of inactivity (at most every 15 minutes per project)."
+        },
+        "agentReview.fontSize": {
+          "type": "number",
+          "default": 14,
+          "minimum": 11,
+          "maximum": 20,
+          "scope": "application",
+          "description": "Base text size in pixels for the Vetted sidebar."
+        },
+        "agentReview.explain.automatic": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Automatically check the visible change in trusted workspaces and, when it needs explaining, show an explanation and a multiple-choice quiz. Vetted uses your enabled provider chain (Antigravity, Codex, Claude Code, OpenAI-compatible API, or editor model) with automatic fallback when one is unavailable, sending the changed lines (known secrets removed) and possibly using your plan usage or credits."
         },
         "agentReview.explain.prompt": {
           "type": "string",
@@ -300,15 +322,86 @@
         "category": "Vetted"
       },
       {
-        "command": "agentReview.explainChange",
-        "title": "Explain This Change (Why?)",
+        "command": "agentReview.visualizeChange",
+        "title": "Why? Show What This Changes",
         "category": "Vetted",
         "icon": "$(sparkle)"
+      },
+      {
+        "command": "agentReview.explainChange",
+        "title": "Ask in Chat About This Change",
+        "category": "Vetted",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "agentReview.exploreFeature",
+        "title": "Explore Feature or Code Path",
+        "category": "Vetted",
+        "icon": "$(compass)"
+      },
+      {
+        "command": "agentReview.exploreSelection",
+        "title": "Explore Selected Code",
+        "category": "Vetted",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "agentReview.showMap",
+        "title": "Show Project Map",
+        "category": "Vetted",
+        "icon": "$(type-hierarchy)"
+      },
+      {
+        "command": "agentReview.importExample",
+        "title": "Import Example JSON",
+        "category": "Vetted",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "agentReview.configureAgent",
+        "title": "Configure AI Providers & Fallback",
+        "category": "Vetted",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "agentReview.tourNext",
+        "title": "Next Tour Stop",
+        "category": "Vetted",
+        "icon": "$(arrow-right)"
+      },
+      {
+        "command": "agentReview.tourPrevious",
+        "title": "Previous Tour Stop",
+        "category": "Vetted",
+        "icon": "$(arrow-left)"
+      },
+      {
+        "command": "agentReview.tourEnd",
+        "title": "End Tour",
+        "category": "Vetted",
+        "icon": "$(close)"
       },
       {
         "command": "agentReview.resetHistory",
         "title": "Reset Review History",
         "category": "Vetted"
+      },
+      {
+        "command": "agentReview.manageStorage",
+        "title": "Manage Review Storage",
+        "category": "Vetted"
+      },
+      {
+        "command": "agentReview.readHere",
+        "title": "Read Explanation Here",
+        "category": "Vetted",
+        "icon": "$(book)"
+      },
+      {
+        "command": "agentReview.closeReading",
+        "title": "Close Explanation in Editor",
+        "category": "Vetted",
+        "icon": "$(close)"
       }
     ],
     "views": {
@@ -322,6 +415,12 @@
       ]
     },
     "menus": {
+      "commandPalette": [
+        {
+          "command": "agentReview.readHere",
+          "when": "false"
+        }
+      ],
       "editor/title": [
         {
           "command": "agentReview.previous",
@@ -411,9 +510,19 @@
           "group": "1_agentReview@3"
         },
         {
-          "command": "agentReview.explainChange",
+          "command": "agentReview.visualizeChange",
           "when": "agentReview.active",
           "group": "1_agentReview@4"
+        },
+        {
+          "command": "agentReview.explainChange",
+          "when": "agentReview.active",
+          "group": "1_agentReview@5"
+        },
+        {
+          "command": "agentReview.exploreSelection",
+          "when": "editorHasSelection",
+          "group": "1_agentReview@6"
         }
       ]
     },
@@ -462,6 +571,21 @@
         "command": "agentReview.nextRisk",
         "key": "ctrl+alt+r",
         "when": "agentReview.count > 0"
+      },
+      {
+        "command": "agentReview.tourNext",
+        "key": "ctrl+alt+right",
+        "when": "agentReview.tourActive"
+      },
+      {
+        "command": "agentReview.tourPrevious",
+        "key": "ctrl+alt+left",
+        "when": "agentReview.tourActive"
+      },
+      {
+        "command": "agentReview.tourEnd",
+        "key": "ctrl+alt+backspace",
+        "when": "agentReview.tourActive"
       }
     ],
     "viewsContainers": {
