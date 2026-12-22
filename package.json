@@ -2,7 +2,7 @@
   "name": "vetted",
   "displayName": "Vetted: Review AI Agent Edits Inline",
   "description": "Accept or reject changes made by any coding agent, inside the file, with line-level control, risk insights, and undo/redo.",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "publisher": "kaiwalya1610",
   "license": "MIT",
   "icon": "media/icon.png",

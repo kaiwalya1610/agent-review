@@ -2,6 +2,10 @@
 
 Accept or reject changes made by any coding agent (Claude Code, Antigravity, Codex, or CLI scripts), inside the file, with hunk and line-level control, local symbol and risk insights, and full undo/redo.
 
+[![Vetted flags a removed admin check, compares a changed refund limit, and quizzes you on it](media/promo.gif)](https://github.com/kaiwalya1610/agent-review/releases/download/v0.7.3/Vetted_promo.mp4)
+
+[Watch the full 97-second video with sound](https://github.com/kaiwalya1610/agent-review/releases/download/v0.7.3/Vetted_promo.mp4)
+
 ## Highlights
 
 - **Stay on Par:** Agents write faster than anyone can read. Vetted shows what each change means, why your agent made it, and which of the changes you accepted are still fuzzy (see [Stay on par](#stay-on-par)).

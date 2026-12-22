@@ -10,3 +10,5 @@ walkthrough/**
 *.map
 node_modules/.package-lock.json
 media/logo.png
+*.mp4
+media/promo.gif
