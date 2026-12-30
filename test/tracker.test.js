@@ -121,6 +121,16 @@ test('a user save seen by the watcher first is still the user\'s', async () => {
   x.t.saving.add('a.txt'); x.w('a.txt', 'mine\n' + agent); await x.t.changed(['a.txt']); await x.t.userSaved('a.txt');
   assert.deepEqual((await x.t.hunks('a.txt')).map(h => h.newText), ['agent\n']);
 });
+test('an edit the editor just reloaded stays under review when the user saves before its turn comes', async () => {
+  const x = await setup({ 'a.txt': base }), agent = base.replace('7', 'agent');
+  let free; x.t.run(() => new Promise(done => { free = done; })); // a pass is still at work
+  x.w('a.txt', agent); const reloaded = x.t.reloaded('a.txt', agent);
+  await new Promise(done => setTimeout(done, 50));
+  x.t.saving.add('a.txt'); x.w('a.txt', 'mine\n' + agent); const saved = x.t.userSaved('a.txt');
+  free(); await Promise.all([reloaded, saved]);
+  assert.deepEqual((await x.t.hunks('a.txt')).map(h => h.newText), ['agent\n']);
+  assert.ok((await x.t.pending())[0].time > 0);
+});
 test('the first keystroke of a user edit is not taken for a reload', async () => {
   const x = await setup({ 'a.txt': base });
   await x.t.reloaded('a.txt', 'm' + base); assert.ok(!x.t.has('a.txt'));
@@ -207,4 +217,134 @@ test("only Vetted's own two files are left out of .vetted", async () => {
     assert.deepEqual(x.t.pendingPaths(), shown, `watcher, git ${git}`);
     assert.deepEqual((await x.open()).pendingPaths(), shown, `restart, git ${git}`);
   }
+});
+
+test('3.8: partial undo and partial redo leave only failed records on their stack without applying counts twice, and read old stores', async () => {
+  // Keep file c pending and an earlier batch with riskCaught=2 so we prove counts are never subtracted twice.
+  const x = await setup({ a: '1\n', b: '1\n', c: '1\n', d: '1\n' });
+  x.w('a', '2\n'); x.w('b', '2\n'); x.w('c', '2\n'); x.w('d', '2\n');
+  await x.t.changed(['a', 'b', 'c', 'd']);
+  await x.t.decide('reject', [{ path: 'c' }], { riskCaught: 2 });
+  await x.t.decide('reject', [{ path: 'a' }, { path: 'b' }], { riskCaught: 3 });
+  const id = x.t.undoStack.at(-1).id;
+  assert.deepEqual([x.t.decided, x.t.stats.rejected, x.t.stats.risksCaught], [3, 3, 5]);
+
+  // Partial undo: b changed on disk so only a is undone; b stays on undoStack with the same batch id.
+  x.w('b', 'other\n'); await x.t.changed(['b']);
+  const u1 = await x.t.undo(id);
+  assert.equal(u1.count, 1);
+  assert.equal(u1.errors.length, 1);
+  assert.equal(x.t.undoStack.length, 2);
+  assert.equal(x.t.undoStack.at(-1).id, id);
+  assert.deepEqual(x.t.undoStack.at(-1).records.map(r => r.path), ['b']);
+  assert.deepEqual(x.t.redoStack.map(s => s.records.map(r => r.path)), [['a']]);
+  assert.notEqual(x.t.redoStack[0].id, id);
+  assert.deepEqual([x.t.decided, x.t.stats.rejected, x.t.stats.risksCaught], [2, 2, 2]);
+
+  // Reloading from disk preserves the remaining failed batch, and retrying undo(id) finishes b without subtracting riskCaught twice.
+  const t2 = await x.open();
+  assert.equal(t2.readOnly, false);
+  assert.deepEqual(t2.undoStack.at(-1).records.map(r => r.path), ['b']);
+  x.w('b', '1\n'); await t2.changed(['b']);
+  const u2 = await t2.undo(id);
+  assert.equal(u2.count, 1);
+  assert.deepEqual(u2.errors, []);
+  assert.equal(x.r('b'), '2\n');
+  assert.equal(t2.undoStack.length, 1);
+  assert.equal(t2.redoStack.length, 2);
+  assert.deepEqual([t2.decided, t2.stats.rejected, t2.stats.risksCaught], [1, 1, 2]);
+
+  // Redoing both split batches restores exact counts once.
+  await t2.redo();
+  await t2.redo();
+  assert.deepEqual([t2.decided, t2.stats.rejected, t2.stats.risksCaught], [3, 3, 5]);
+
+  // Partial redo: undo a full batch, change b on disk, redo -> a redone, b stays on redoStack, riskCaught not added twice.
+  const y = await setup({ a: '1\n', b: '1\n', c: '1\n' });
+  y.w('a', '2\n'); y.w('b', '2\n'); y.w('c', '2\n');
+  await y.t.changed(['a', 'b', 'c']);
+  await y.t.decide('reject', [{ path: 'a' }, { path: 'b' }], { riskCaught: 2 });
+  await y.t.undo();
+  const rid = y.t.redoStack[0].id;
+  y.w('b', '3\n'); await y.t.changed(['b']);
+  const r1 = await y.t.redo(rid);
+  assert.equal(r1.count, 1);
+  assert.equal(r1.errors.length, 1);
+  assert.equal(y.t.redoStack.length, 1);
+  assert.equal(y.t.redoStack[0].id, rid);
+  assert.deepEqual(y.t.redoStack[0].records.map(r => r.path), ['b']);
+  assert.deepEqual(y.t.undoStack.map(s => s.records.map(r => r.path)), [['a']]);
+  assert.deepEqual([y.t.decided, y.t.stats.rejected, y.t.stats.risksCaught], [1, 1, 2]);
+  y.w('b', '2\n'); await y.t.changed(['b']);
+  const r2 = await y.t.redo(rid);
+  assert.equal(r2.count, 1);
+  assert.deepEqual(r2.errors, []);
+  assert.equal(y.t.redoStack.length, 0);
+  assert.equal(y.t.undoStack.length, 2);
+  assert.deepEqual([y.t.decided, y.t.stats.rejected, y.t.stats.risksCaught], [2, 2, 2]);
+
+  // Backward compatibility: load a store written in the old v0.3 array undo.json format.
+  const z = await setup({ a: '1\n', b: '1\n' });
+  const legacyUndo = [[
+    { path: 'a', before: { base: '1\n', cur: '2\n' }, after: { base: '1\n', cur: '1\n' }, mode: 0o644 },
+    { path: 'b', before: { base: '1\n', cur: '2\n' }, after: { base: '1\n', cur: '1\n' }, mode: 0o644 },
+  ]];
+  fs.writeFileSync(path.join(z.storeDir, 'undo.json'), JSON.stringify(legacyUndo));
+  const old = await z.open();
+  assert.equal(old.readOnly, false);
+  assert.equal(old.undoStack.length, 1);
+  z.w('b', 'changed\n'); await old.changed(['b']);
+  const lu = await old.undo();
+  assert.equal(lu.count, 1);
+  assert.deepEqual(old.undoStack[0].records.map(r => r.path), ['b']);
+});
+
+test('3.9: userRenamed moves deferred, ignored, time and edit state for files and folders, and survives reload', async () => {
+  const x = await setup({ a: '1\n', g: '1\n', 'dir/p': '1\n', 'dir/q': '1\n' });
+  x.w('a', '2\n'); x.w('dir/p', '2\n');
+  await x.t.changed(['a', 'dir/p']);
+  await x.t.defer('a', true);
+  await x.t.defer('dir/p', true);
+  await x.t.ignore('g', true);
+  await x.t.ignore('dir/q', true);
+  const aTime = x.t.times.get('a');
+  assert.ok(aTime > 0);
+
+  // Rename pending+deferred file a -> b.
+  fs.renameSync(path.join(x.root, 'a'), path.join(x.root, 'b'));
+  await x.t.userRenamed('a', 'b');
+  const rows = await x.t.pending();
+  const bRow = rows.find(r => r.path === 'b');
+  assert.ok(bRow);
+  assert.equal(bRow.time, aTime);
+  assert.equal(bRow.deferred, true);
+  assert.equal(x.t.deferred.has('a'), false);
+  assert.equal(x.t.times.has('a'), false);
+
+  // Rename ignored file g -> h; editing h must stay ignored.
+  fs.renameSync(path.join(x.root, 'g'), path.join(x.root, 'h'));
+  await x.t.userRenamed('g', 'h');
+  x.w('h', '2\n'); await x.t.changed(['h']);
+  assert.deepEqual(x.t.ignored.has('g'), false);
+  assert.deepEqual(x.t.ignored.has('h'), true);
+  assert.equal(x.t.has('h'), false);
+
+  // Rename folder dir -> moved; both deferred pending file and ignored file keep state.
+  const pTime = x.t.times.get('dir/p');
+  fs.renameSync(path.join(x.root, 'dir'), path.join(x.root, 'moved'));
+  await x.t.userRenamed('dir', 'moved');
+  x.w('moved/q', '2\n'); await x.t.changed(['moved/q']);
+  assert.equal(x.t.deferred.has('moved/p'), true);
+  assert.equal(x.t.times.get('moved/p'), pTime);
+  assert.equal(x.t.ignored.has('moved/q'), true);
+  assert.equal(x.t.has('moved/q'), false);
+
+  // Reloading from disk keeps all moved state and remains readable.
+  const reloaded = await x.open();
+  assert.equal(reloaded.readOnly, false);
+  assert.equal(reloaded.deferred.has('b'), true);
+  assert.equal(reloaded.times.get('b'), aTime);
+  assert.equal(reloaded.ignored.has('h'), true);
+  assert.equal(reloaded.deferred.has('moved/p'), true);
+  assert.equal(reloaded.ignored.has('moved/q'), true);
 });

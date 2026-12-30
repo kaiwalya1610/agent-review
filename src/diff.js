@@ -124,11 +124,21 @@ function replaceLines(text, start, end, replacement) {
 const acceptHunk = (baseline, h) => replaceLines(baseline, h.oldStart, h.oldEnd, h.newText);
 const rejectHunk = (current, h) => replaceLines(current, h.newStart, h.newEnd, h.oldText);
 
+// Insert picked lines without gluing adjacent lines when either side lacks a trailing newline.
+function insertLines(text, at, picked, eol) {
+  const l = splitLines(text);
+  const before = l.slice(0, at).join(''), after = l.slice(at).join('');
+  const lead = before && !before.endsWith('\n') ? eol : '';
+  const trail = after && !picked.endsWith('\n') ? eol : '';
+  return before + lead + picked + trail + after;
+}
+
 // Accept or reject an arbitrary 0-based inclusive line range [startLine, endLine]
 // on either the 'modified' (current) or 'original' (baseline) document.
 function decideLines(action, baseline, current, startLine, endLine, side = 'modified') {
   const lo = Math.max(0, Math.min(startLine, endLine));
   const hi = Math.max(startLine, endLine);
+  const eol = /\r\n/.test(baseline) || /\r\n/.test(current) ? '\r\n' : '\n';
   const hs = diff(baseline, current);
   let base = baseline, cur = current, changed = 0;
 
@@ -153,7 +163,7 @@ function decideLines(action, baseline, current, startLine, endLine, side = 'modi
           base = replaceLines(base, ovStart, ovEnd, '');
         } else {
           const at = relA === 0 ? h.newStart : h.newEnd;
-          cur = replaceLines(cur, at, at, picked);
+          cur = insertLines(cur, at, picked, eol);
         }
       }
       changed++;
@@ -181,7 +191,7 @@ function decideLines(action, baseline, current, startLine, endLine, side = 'modi
       const picked = newLines.slice(relA, relB).join('');
       if (action === 'accept') {
         const at = relA === 0 ? h.oldStart : h.oldEnd;
-        base = replaceLines(base, at, at, picked);
+        base = insertLines(base, at, picked, eol);
       } else {
         cur = replaceLines(cur, ovStart, ovEnd, '');
       }

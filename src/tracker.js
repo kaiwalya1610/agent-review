@@ -473,7 +473,8 @@ class Tracker extends EventEmitter {
   }
 
   // Files changed on disk by something other than this editor.
-  async external(paths) {
+  // held: files whose contents were read before this ran.
+  async external(paths, held = new Map()) {
     const wasEmpty = this.current.size === 0;
     const isKnown = p => this.index.has(p) || this.current.has(p) || this.others.has(p);
     const known = paths.filter(isKnown);
@@ -506,9 +507,9 @@ class Tracker extends EventEmitter {
           continue;
         }
       }
-      const d = await this.read(p);
+      const d = held.get(p) || await this.read(p);
       // Checked after reading: what we read may be the user's own save, which userSaved() handles.
-      if (this.saving.has(p)) continue;
+      if (this.saving.has(p) && !held.has(p)) continue;
       if (d === undefined) {
         const g = await this.sig(p);
         if (g && !this.index.has(p)) this.others.set(p, g);
@@ -615,11 +616,13 @@ class Tracker extends EventEmitter {
 
   // A clean document changed. Usually the editor reloaded it from disk, but the
   // first keystroke of an edit looks the same, so only trust it if disk agrees.
+  // Read at once, not when its turn comes: the user's own save may land first, and what was reloaded would pass for theirs.
   reloaded(p, seen) {
+    const reading = this.read(p);
     return this.run(async () => {
-      const d = await this.read(p), same = t => t.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+      const d = await reading, same = t => t.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
       if (!d || same(d.text) !== same(seen)) return;
-      await this.external([p]);
+      await this.external([p], new Map([[p, d]]));
       await this.done();
     });
   }
@@ -653,13 +656,23 @@ class Tracker extends EventEmitter {
   }
   userRenamed(from, to) {
     return this.run(async () => {
-      for (const k of this.under(from)) {
+      const keys = [...new Set([...this.under(from), ...this.ignored])].filter(k => k === from || k.startsWith(from + '/'));
+      for (const k of keys) {
         const n = to + k.slice(from.length), e = this.index.get(k);
-        this.index.delete(k); this.current.delete(k); this.times.delete(k); this.edits.delete(k); this.committed.delete(k); this.deferred.delete(k); this.dirty = true;
+        const time = this.times.get(k), edits = this.edits.get(k), committed = this.committed.get(k);
+        const deferred = this.deferred.has(k), ignored = this.ignored.has(k);
+        this.index.delete(k); this.current.delete(k); this.times.delete(k); this.edits.delete(k); this.committed.delete(k); this.deferred.delete(k); this.ignored.delete(k); this.dirty = true;
         if (this.skipped(n)) continue;
         if (e) this.index.set(n, e);
+        if (ignored) { this.ignored.add(n); continue; }
         const d = await this.read(n);
         if (d !== undefined) this.note(n, d && d.text);
+        if (this.current.has(n)) {
+          if (time !== undefined) this.times.set(n, time);
+          if (edits !== undefined) this.edits.set(n, edits);
+          if (committed !== undefined) this.committed.set(n, committed);
+          if (deferred) this.deferred.add(n);
+        }
       }
       await this.done();
     });
@@ -838,11 +851,12 @@ class Tracker extends EventEmitter {
   }
 
   batchLabel(action, records) {
+    if (action !== 'accept' && action !== 'reject') return `${records.length} file${records.length === 1 ? '' : 's'}`;
     const verb = action === 'accept' ? 'Accepted' : 'Rejected';
     if (records.length === 1) {
-      const r = records[0];
+      const r = records[0], n = r.n || 1;
       const name = path.posix.basename(r.path);
-      return `${verb} ${name} (${r.n} ${r.n === 1 ? 'change' : 'changes'})`;
+      return `${verb} ${name} (${n} ${n === 1 ? 'change' : 'changes'})`;
     }
     const total = records.reduce((a, r) => a + (r.n || 1), 0);
     return `${verb} ${records.length} files (${total} ${total === 1 ? 'change' : 'changes'})`;
@@ -905,7 +919,7 @@ class Tracker extends EventEmitter {
         : this.undoStack.length - 1;
       if (idx < 0) return { count: 0, errors: [] };
       const batch = this.undoStack[idx];
-      const errors = [], undone = [];
+      const errors = [], undone = [], failed = [];
       // Going back past a later decision would quietly drop it, and undoing that one next would accept this one again.
       // Refuse the whole batch: undoing only part of it would leave the rest with no way back.
       for (const r of new Map(batch.records.map(x => [x.path, x])).values()) {
@@ -925,13 +939,22 @@ class Tracker extends EventEmitter {
           if (this.current.has(r.path)) this.times.set(r.path, r.prevTime || Date.now());
           this.decided = Math.max(0, this.decided - (r.n || 1));
           undone.push(r);
-        } catch (e) { errors.push(e.message); }
+        } catch (e) { failed.push(r); errors.push(e.message); }
       }
       if (!undone.length) return { count: 0, errors, label: batch.label }; // nothing moved: the batch stays where it was
-      this.undoStack.splice(idx, 1);
+      undone.reverse();
+      const risk = batch.riskCaught || 0;
+      if (failed.length) {
+        failed.reverse();
+        // Keep failed records under the original batch id with riskCaught cleared so counts are never applied twice.
+        this.undoStack[idx] = { ...batch, riskCaught: 0, label: this.batchLabel(batch.action, failed), records: failed };
+        this.redoStack.push({ ...batch, id: `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, label: this.batchLabel(batch.action, undone), records: undone });
+      } else {
+        this.undoStack.splice(idx, 1);
+        this.redoStack.push({ ...batch, records: undone });
+      }
       this.obsolete = true;
-      this.applyStatsDelta(undone, -1, batch.riskCaught || 0);
-      this.redoStack.push({ ...batch, records: undone.reverse() });
+      this.applyStatsDelta(undone, -1, risk);
       this.dirty = true;
       await this.saveUndo();
       await this.done();
@@ -946,7 +969,7 @@ class Tracker extends EventEmitter {
         : this.redoStack.length - 1;
       if (idx < 0) return { count: 0, errors: [] };
       const batch = this.redoStack[idx];
-      const errors = [], redone = [];
+      const errors = [], redone = [], failed = [];
       for (const r of batch.records) {
         try {
           const { before, after } = await this.resolveRecord(r);
@@ -960,13 +983,19 @@ class Tracker extends EventEmitter {
           }
           this.decided += (r.n || 1);
           redone.push(r);
-        } catch (e) { errors.push(e.message); }
+        } catch (e) { failed.push(r); errors.push(e.message); }
       }
       if (!redone.length) return { count: 0, errors, label: batch.label };
-      this.redoStack.splice(idx, 1);
+      const risk = batch.riskCaught || 0;
+      if (failed.length) {
+        this.redoStack[idx] = { ...batch, riskCaught: 0, label: this.batchLabel(batch.action, failed), records: failed };
+        this.undoStack.push({ ...batch, id: `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, label: this.batchLabel(batch.action, redone), records: redone });
+      } else {
+        this.redoStack.splice(idx, 1);
+        this.undoStack.push({ ...batch, records: redone });
+      }
       this.obsolete = true;
-      this.applyStatsDelta(redone, 1, batch.riskCaught || 0);
-      this.undoStack.push({ ...batch, records: redone });
+      this.applyStatsDelta(redone, 1, risk);
       this.dirty = true;
       await this.saveUndo();
       await this.done();

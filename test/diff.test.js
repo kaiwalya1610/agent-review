@@ -1,6 +1,6 @@
 'use strict';
 const test = require('node:test'), assert = require('node:assert');
-const { diff, acceptHunk, rejectHunk, rebase, hunkKey, hunkKeys, findHunk } = require('../src/diff');
+const { diff, acceptHunk, rejectHunk, acceptLines, rejectLines, rebase, hunkKey, hunkKeys, findHunk } = require('../src/diff');
 
 test('simple edit is one hunk', () => {
   const [h, ...rest] = diff('a\nb\nc\n', 'a\nB\nc\n');
@@ -93,4 +93,73 @@ test('hunkKeys reads each hunk a fixed number of times', () => {
   const hs = Array.from({ length: 1000 }, (_, i) => ({ get oldText() { reads++; return `old${i}`; }, newText: 'n', oldStart: i, newStart: i }));
   hunkKeys(hs);
   assert.ok(reads <= 4000, `${reads} reads`);
+});
+
+test('3.6: property — deciding line ranges of changes with or without final newline never glues lines and reaches target', () => {
+  const lineSet = s => new Set(s === '' ? [] : s.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n'));
+  const checkLines = (text, allowed, ctx) => {
+    for (const l of lineSet(text)) assert.ok(allowed.has(l), `invented/glued line ${JSON.stringify(l)} in ${JSON.stringify(text)} (${ctx})`);
+  };
+
+  // Explicit no-EOL repros first (LF and CRLF).
+  assert.deepEqual(acceptLines('x\nfoo', 'x\nfoo\nbar', 2, 2), { baseline: 'x\nfoo\nbar', current: 'x\nfoo\nbar', changed: 1 });
+  assert.deepEqual(acceptLines('x\r\nfoo', 'x\r\nfoo\r\nbar', 2, 2), { baseline: 'x\r\nfoo\r\nbar', current: 'x\r\nfoo\r\nbar', changed: 1 });
+  assert.deepEqual(rejectLines('a\nb\nc\n', 'a\nX', 2, 2, 'original'), { baseline: 'a\nb\nc\n', current: 'a\nX\nc\n', changed: 1 });
+  assert.deepEqual(rejectLines('a\nb', 'a\nX\nY\n', 1, 1, 'original'), { baseline: 'a\nb', current: 'a\nb\nX\nY\n', changed: 1 });
+
+  // Seeded property test across files with and without final newline, LF and CRLF.
+  let seed = 42;
+  const r = n => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % n;
+  const pool = ['alpha', 'beta', 'gamma', 'delta', 'eps'];
+  for (let t = 0; t < 250; t++) {
+    const eol = r(4) === 0 ? '\r\n' : '\n';
+    const gen = () => {
+      const len = r(9);
+      return len ? Array.from({ length: len }, () => pool[r(pool.length)]).join(eol) + (r(2) ? eol : '') : '';
+    };
+    const A = gen(), B = gen();
+    const allowed = new Set([...lineSet(A), ...lineSet(B)]);
+
+    for (const action of ['accept', 'reject']) {
+      let base = A, cur = B;
+      for (let step = 0; step < 60; step++) {
+        const hs = diff(base, cur);
+        if (!hs.length) break;
+        const h = hs[r(hs.length)];
+        const fn = action === 'accept' ? acceptLines : rejectLines;
+        let res;
+        if (h.newEnd > h.newStart) {
+          const span = h.newEnd - h.newStart;
+          const a = h.newStart + r(span), b = h.newStart + r(span);
+          res = fn(base, cur, Math.min(a, b), Math.max(a, b), 'modified');
+        } else {
+          // Pure deletion: decide either via modified anchor or an original line range.
+          if (r(2)) {
+            res = fn(base, cur, h.newStart, h.newStart, 'modified');
+          } else {
+            const span = h.oldEnd - h.oldStart;
+            const a = h.oldStart + r(span), b = h.oldStart + r(span);
+            res = fn(base, cur, Math.min(a, b), Math.max(a, b), 'original');
+          }
+        }
+        assert.ok(res.changed > 0, `expected progress on ${JSON.stringify([A, B, base, cur, action])}`);
+        base = res.baseline;
+        cur = res.current;
+        checkLines(base, allowed, `${action} base t=${t}`);
+        checkLines(cur, allowed, `${action} cur t=${t}`);
+      }
+      assert.equal(base, cur, `did not converge for ${action} on ${JSON.stringify([A, B])}`);
+      assert.equal(base, action === 'accept' ? B : A, `wrong final text for ${action} on ${JSON.stringify([A, B])}`);
+    }
+
+    // Also test original-side partial reject on replacement hunks never invents/glues lines.
+    const hs0 = diff(A, B);
+    for (const h of hs0) {
+      if (h.oldEnd > h.oldStart) {
+        const at = h.oldStart + r(h.oldEnd - h.oldStart);
+        const res = rejectLines(A, B, at, at, 'original');
+        checkLines(res.current, allowed, `orig reject t=${t}`);
+      }
+    }
+  }
 });
