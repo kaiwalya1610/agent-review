@@ -16,7 +16,7 @@ body{
   --rule:color-mix(in srgb,var(--ink) 14%,var(--paper));
   --raise:color-mix(in srgb,var(--ink) 6%,var(--paper));
   --press:color-mix(in srgb,var(--ink) 11%,var(--paper));
-  --ok:#51daa7;--no:#e8696f;--warn:#eba002;
+  --ok:#51daa7;--no:#e8696f;--warn:#eba002;--pen:#86aefc;
   --focus:var(--vscode-focusBorder,#0078d4);
   --code:"Fira Code",var(--vscode-editor-font-family,monospace);
   --prose:var(--vscode-font-family,system-ui,sans-serif);
@@ -30,9 +30,9 @@ body{
   --shadow:0 1px 2px rgba(0,0,0,.24),0 8px 24px rgba(0,0,0,.28);
   --dur:160ms;--ease:cubic-bezier(.2,0,0,1);
 }
-body.vscode-light{--ink-2:color-mix(in srgb,var(--ink) 86%,var(--paper));--ink-3:color-mix(in srgb,var(--ink) 62%,var(--paper));--ok:#1c7454;--no:#8a1226;--warn:#925a00;--shadow:0 1px 2px rgba(0,0,0,.08),0 8px 24px rgba(0,0,0,.12)}
+body.vscode-light{--ink-2:color-mix(in srgb,var(--ink) 86%,var(--paper));--ink-3:color-mix(in srgb,var(--ink) 62%,var(--paper));--ok:#1c7454;--no:#8a1226;--warn:#925a00;--pen:#2a55c9;--shadow:0 1px 2px rgba(0,0,0,.08),0 8px 24px rgba(0,0,0,.12)}
 body.vscode-high-contrast,body.vscode-high-contrast-light{--ink-2:var(--ink);--rule:var(--vscode-contrastBorder,var(--ink));--ink-3:var(--ink)}
-body.vscode-high-contrast-light{--ok:#1c7454;--no:#8a1226;--warn:#925a00}
+body.vscode-high-contrast-light{--ok:#1c7454;--no:#8a1226;--warn:#925a00;--pen:#2a55c9}
 
 *,*::before,*::after{box-sizing:border-box}
 html,body{overflow-x:clip}
@@ -210,6 +210,63 @@ button[hidden]{display:none}
 .cfoot .nav button{min-height:28px;flex:1;color:var(--ink-2)}
 .enter{animation:enter var(--dur) var(--ease)}
 
+/* The briefing: a flow drawn in blue pen. Pen is the drawing's own colour and no verdict; weight, shape and strike-through
+   say what is new, changed or gone. */
+.bf{padding:var(--s3) 0 var(--s5);border-top:1px solid var(--rule);overflow-wrap:anywhere}
+.bf-title{font:600 calc(var(--fs) + 6px)/1.32 var(--prose);letter-spacing:-.01em;margin:var(--s1) 0 var(--s4);text-wrap:balance}
+.bf h4{margin:0;font:600 var(--t2)/1.5 var(--code)}
+.bf-wait{margin:calc(var(--s2)*-1) 0 var(--s4);padding-bottom:var(--s2);background:linear-gradient(90deg,transparent,var(--pen),transparent) 0 100%/40% 2px no-repeat;animation:scan 1.6s var(--ease) infinite alternate}
+.bf-flow+.bf-flow{margin-top:var(--s4)}
+.bf-name{min-height:28px;margin-bottom:var(--s2)}
+.bf-flow ol{list-style:none;margin:0;padding:0}
+.bf-step{display:grid;grid-template-columns:24px minmax(0,1fr);gap:var(--s3);margin:0}
+.bf-rail{position:relative;display:flex;flex-direction:column;align-items:center;min-height:100%}
+.bf-rail svg{flex:none;fill:none;stroke:var(--pen);stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.bf-node{width:24px;height:24px;margin-top:4px}
+.bf-rail .bf-line{flex:1 1 0;width:10px;height:0;min-height:12px;margin-top:2px}.bf-line path{vector-effect:non-scaling-stroke}
+.bf-tip{width:12px;height:8px;margin:-8px 0 -3px}
+.parts .bf-line{stroke-dasharray:1 5}
+.bf-step.new .bf-node path:first-child{fill:var(--pen)}.bf-step.new:not(.done) .bf-node path+path{stroke:var(--paper);stroke-width:2.2}
+.bf-step.same .bf-node{stroke:var(--ink-3);stroke-dasharray:2.5 3.5;transform:scale(.62)}
+.bf-step.gone .bf-node,.bf-step.done .bf-node{stroke:var(--ink-3)}.bf-step.done .bf-node path:first-child{fill:none}
+.bf-main{min-width:0;padding-bottom:10px}
+.bf-body{width:100%;display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:6px 10px;text-align:left;white-space:normal;font:var(--t3)/1.45 var(--prose);border:1.5px solid var(--pen);border-radius:14px 5px 12px 6px/6px 12px 5px 14px}
+.bf-step.new .bf-body{background:color-mix(in srgb,var(--pen) 13%,var(--paper));font-weight:600}
+.bf-step.same .bf-body{border-color:transparent;padding:6px 0;color:var(--ink-2)}
+.bf-step.gone .bf-body,.bf-step.done .bf-body{border:1.5px dashed var(--ink-3);color:var(--ink-2)}
+.bf-step.gone .bf-text,.bf-step.rejected .bf-text{text-decoration:line-through;text-decoration-thickness:1.5px}
+.bf-words{display:flex;align-items:baseline;gap:var(--s2);width:100%}
+.bf-count{flex:none;font:500 var(--t1)/1.5 var(--code);color:var(--ink-2)}
+.bf-swap{display:flex;flex-wrap:wrap;align-items:center;gap:2px var(--s2);margin:2px 0;font:var(--t2)/1.6 var(--code);font-variant-ligatures:none}
+.bf-swap del{color:var(--ink-2);text-decoration-thickness:1.5px}
+.bf-to{display:inline-flex;align-items:center;gap:var(--s2);min-width:0}
+.bf-swap svg{width:13px;height:13px;color:var(--ink-2)}
+.bf-swap mark{color:inherit;font-weight:600;padding:0 5px;border-radius:7px 3px 6px 4px;background:linear-gradient(color-mix(in srgb,var(--pen) 34%,transparent),color-mix(in srgb,var(--pen) 34%,transparent)) 0 0/100% 100% no-repeat}
+.bf-ball{position:absolute;left:7px;top:12px;width:10px;height:10px;border-radius:50%;background:var(--ink);opacity:0}
+.playing .bf-ball{animation:roll 420ms cubic-bezier(.45,0,.75,1)}
+.playing .bf-node{animation:hop 320ms var(--ease) backwards}
+.playing .bf-body{animation:land 320ms var(--ease) backwards}
+.playing mark{animation:swipe 480ms var(--ease) backwards}
+.bf-places{display:flex;flex-direction:column;align-items:flex-start;padding:var(--s1) 0 0 var(--s2)}
+.bf-place{justify-content:flex-start;gap:var(--s2);max-width:100%;text-align:left;white-space:normal;font-size:var(--t1)}
+.bf-place.seen .mono,.bf-peek .seen .bf-say{color:var(--ink-2)}
+button.bf-rest{display:flex;margin-top:var(--s2);color:var(--ink-2)}
+.bf-peek{margin-top:var(--s5)}
+.bf-peek button{width:100%;justify-content:flex-start;align-items:flex-start;gap:var(--s2);padding:var(--s2) 0;text-align:left;white-space:normal;border:0;border-bottom:1px solid var(--rule);border-radius:0}
+.bf-peek button:hover:not(:disabled){background:none}
+.bf-peek button svg{align-self:center;color:var(--ink-2);transition:transform var(--dur) var(--ease)}
+.bf-peek button:hover svg,.bf-peek button:focus-visible svg{transform:translateX(3px);color:var(--ink)}
+.bf-peek .tag{width:8px;margin-top:.55em;line-height:1}
+.bf-say{display:block;font:var(--t3)/1.45 var(--prose)}
+.bf-ask{margin-top:var(--s4)}
+.bf-acts{position:sticky;bottom:0;z-index:4;margin:var(--s4) calc(var(--s4)*-1) 0;padding:var(--s3) var(--s4);background:var(--paper)}.bf-acts button{min-height:36px}.bf-acts .main{flex:1}
+.bf-tests{margin-top:var(--s2)}.bf-tests .row{min-height:32px}
+.bf-tests button{min-height:32px}
+.bf-said{font:600 var(--t2)/1.5 var(--code)}.bf-said.passed{color:var(--ok)}.bf-said.failed{color:var(--no)}
+.bf-tests .row{flex-wrap:wrap}.bf-tests .bf-said{flex-basis:150px}.bf-cmd{margin-top:var(--s1);white-space:pre-wrap}
+.bf .by{margin-top:var(--s3)}
+button.bf-back{margin-bottom:var(--s2);color:var(--ink-2)}
+
 /* Boundary example */
 .vis{margin:var(--s2) 0}
 .vcap{font-size:var(--t4);line-height:1.45;margin:var(--s2) 0 var(--s3)}
@@ -366,7 +423,12 @@ details[open]>summary::before{transform:rotate(135deg)}
 @keyframes sheen{from{background-position:200% 0}to{background-position:0 0}}
 @keyframes enter{from{opacity:0;transform:translateY(4px)}}
 @keyframes draw{from{stroke-dashoffset:30}}
-@media (max-height:640px){.cfoot{position:static}}
+@keyframes roll{from{top:12px;opacity:1}96%{opacity:1}to{top:calc(100% + 12px);opacity:0}}
+@keyframes hop{from{opacity:0;transform:scale(.3)}60%{transform:scale(1.18)}}
+@keyframes land{from{opacity:0;transform:translateX(-6px)}}
+@keyframes swipe{from{background-size:0 100%}}
+@keyframes scan{from{background-position:0 100%}to{background-position:100% 100%}}
+@media (max-height:640px){.cfoot{position:static}.bf-acts{position:static}}
 /* AI providers pane */
 .ai-box{padding:var(--s4) 0;overflow-wrap:anywhere}
 .ai-box h3{font:600 var(--t4)/1.4 var(--code)}
@@ -414,7 +476,7 @@ details[open]>summary::before{transform:rotate(135deg)}
 @media (forced-colors:active){.strip i,.dot,.seg-acc,.seg-rej,.tag::before{forced-color-adjust:none}}
 ${diagramCSS}
 ${chartsCSS}
-@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:1ms!important;animation-duration:1ms!important;animation-iteration-count:1!important}.live::before{animation:none!important}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition-duration:1ms!important;animation-duration:1ms!important;animation-delay:0s!important;animation-iteration-count:1!important}.live::before{animation:none!important}}
 `;
 
 module.exports = { CSS };

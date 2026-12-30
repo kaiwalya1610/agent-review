@@ -122,9 +122,10 @@ class Sidebar {
     state.fontSize = this.review.fontSize?.() ?? 14;
     // Reading starts where guided review would: at the riskiest change, not the first file name.
     const [first] = state.guide.active ? [] : guidedOrder(this.review.changes || []);
-    if (first) state.preview = state.card || this.review.card(first);
+    if (first && !state.brief) state.preview = state.card || this.review.card(first); // a batch starts at its briefing instead
     this.shows(state.preview || state.card);
     this.view.webview.postMessage(state);
+    this.review.scheduleBriefing?.();
   }
 }
 

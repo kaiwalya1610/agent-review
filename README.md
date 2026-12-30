@@ -15,8 +15,9 @@ Accept or reject changes made by any coding agent (Claude Code, Antigravity, Cod
 - **Why? Pictures:** Click **Why?** on any change (CodeLens, hover, right-click, or the sidebar's **Why** button / `w`) to see what it does in the sidebar: for a changed number in a comparison, before and after results for an example value you can edit, with presets, a three-range strip and a table. The picture is worked out locally from the lines. The written explanation beside it comes from AI once you approve it (see [AI explanations](#ai-explanations)). **Ask in chat** opens Cursor's chat pane (`Cmd+L`) prefilled with a structured prompt and the change's code + context; press Enter to ask whatever model you have selected there.
 - **Close the Loop with Your Agent:** Use **Reject with Note** on any hunk or file, then click **Copy prompt for agent** to get a clean Markdown summary with exact file paths, line ranges, symbols, and reasons to paste straight into Claude Code or Antigravity.
 - **Clear Inline Actions:** The change under your cursor gets a coloured edge plus green **Accept** and red **Reject** hints with their shortcuts; hover it for clickable coloured buttons. CodeLens actions carry icons and shortcut hints. Colours are themeable (`agentReview.acceptBackground`, `agentReview.rejectBackground`, `agentReview.focusedChangeBorder`, …) and the hints can be turned off with `agentReview.showActionHints`.
+- **In Short:** When an agent leaves more than one change, the sidebar opens on one card for the whole batch: what your code does differently now, drawn as a flow, with the few changes worth a peek, **Accept all** and **Run tests** (see [In short](#in-short)).
 - **Review Strip:** One bar for every waiting change, riskiest first: height is size, colour is risk, and the line underneath fills green and red as you decide. Click a bar to open that change.
-- **Explained Before You Ask:** The sidebar opens on the riskiest change with its code and a local explanation. **Ask walkthrough** (`2`) opens the relevant files and explains each highlighted range inside the editor.
+- **Explained Before You Ask:** A single change opens with its code and a local explanation. **Ask walkthrough** (`2`) opens the relevant files and explains each highlighted range inside the editor.
 - **Stories:** Ask a question and Vetted opens a notebook that draws the answer page by page while a voice explains it. Stop anywhere, play with a page, circle something and ask. It works for a change, for a whole project, and for results such as two backtest runs (see [Stories](#stories)).
 - **Insights:** Progress, risk, size, kind and pace of the review as charts (`3`), each with a one-line summary and a table, plus a map of which changed files use each other.
 - **Fast Review Flow:** Live agent-writing banner, search and category/risk filters, three list views (time, folder, sortable table with column choice and row selection), Defer/Pin for later, keyboard flow mode (`j`/`k`, `a`/`x`/`n`/`d`, `u`/`r`, `/`, `?`), and a Review Complete recap card.
@@ -31,13 +32,26 @@ Accept or reject changes made by any coding agent (Claude Code, Antigravity, Cod
 
 ## How Tracking Works
 
-It covers every local project you open (filter live with `agentReview.onlyFolders`), nested git repositories, and git worktrees where agents often work. Copies of your text files and SHA-referenced undo/redo history stay strictly in workspace storage on this machine (`0600` permissions). Nothing is sent anywhere unless you approve [AI explanations](#ai-explanations), which send the change you are looking at and the next one in review order, or turn on the OpenRouter voice for [walkthroughs](#explore--integrated-walkthroughs), which sends the text it reads aloud. Known secrets are removed from both.
+It covers every local project you open (filter live with `agentReview.onlyFolders`), nested git repositories, and git worktrees where agents often work. Copies of your text files and SHA-referenced undo/redo history stay strictly in workspace storage on this machine (`0600` permissions). Nothing is sent anywhere unless you approve [AI explanations](#ai-explanations), which send the finished batch, the change you are looking at and the next one in review order, or turn on the OpenRouter voice for [walkthroughs](#explore--integrated-walkthroughs), which sends the text it reads aloud. Known secrets are removed from both.
 
 To start over, run **Vetted: Reset Review History** (or pick it from the status-bar menu): whatever is on disk becomes the new accepted copy, and undo history and rejection notes are cleared. Stored copies for folders that no longer exist, such as removed worktrees, are deleted automatically when the extension starts.
 
 Gitignored files are left out; tracked folders inside git repos (including `build/` or `target/`) are reviewed normally. Files that look like secrets (`.env`, keys, `credentials.json`), binaries, files over 1 MB, and pre-existing untracked files are never copied automatically and are named in the sidebar (with a one-click **Track from now** option where safe).
 
 Anything written to disk outside the editor counts as an agent change. Edits saved inside the editor count as yours and rebase cleanly around pending agent changes. Branch switches, pulls, merges, and resets are separated via git reflog and not mixed into the review, while agent commits stay under review with their commit hash shown.
+
+## In short
+
+One card for a whole batch, so you can take it in before you accept it.
+
+- **The picture is a flow.** It follows what your program does, step by step. A plus is new, a wave works differently now, a cross no longer happens, and a dotted ring was there all along. Where one value was swapped for another you see both. Click a step for its changes, and the play button to watch it again.
+- **Worth a peek.** Up to four changes most likely to surprise you. A high risk Vetted found in code is always among them.
+- **Accept all** takes exactly the batch on the card. If something new came in, nothing is accepted and the card shows it first. You can undo it.
+- **Run tests** runs your project's own test command in a terminal and shows whether it passed. It runs only when you click, in trusted workspaces, and the card shows everything it will run. Set another with `agentReview.testCommand`.
+- **When it is written.** About ten seconds after the agent goes quiet, if the sidebar is open, and again when at least a quarter of the batch is new. Smaller additions are counted on the card, with **Update**. With `agentReview.explain.automatic` off it is written only when you ask.
+- **Without AI** the card shows the parts of the project that changed and their largest files, worked out on your machine.
+
+An AI writes the flow, so it can be wrong. Of a large batch it reads the riskiest and largest changes closely and only the names and sizes of the rest; the card says how many.
 
 ## Why? Explanations
 
@@ -94,7 +108,8 @@ Small edits stay quiet. Docs, comments, formatting and routine flag toggles get 
 - **Connection test:** Each provider's **Test** button sends a tiny synthetic JSON check with zero project code (in trusted workspaces only).
 - **One approval:** Nothing is sent until you enable a provider or approve the one-time offer. With no providers configured yet, Vetted offers an installed CLI once and includes **Choose provider…** to open the **AI** tab.
 - **What is sent.** The changed lines you are looking at, small edits included, (old and new side, with the line numbers) plus your question, to the active provider only. Known secrets are redacted first, and `.env`, key, and credential files are never sent.
-- **What is sent in Whole project.** Your question and a list of file names with their line counts and main declarations (about 40 KB at most), then only the files the provider asks for from that list: up to 10 files, 1,200 lines and 64 KB in all, in at most three requests. Secret files, git-ignored files, generated or vendored folders, links and binary files are never listed or read. The provider never reads your disk itself.
+- **What is sent for the briefing.** The path, function name and size of every change in the batch (16 KB at most), and the changed lines of as many as fit in 48 KB, in one request. If an OpenAI-compatible API sends back something that cannot be read, it is asked once more. Known secrets are removed first, and secret files are not even named: the card lists them apart, as changes the AI did not see.
+- **What is sent in Whole project.** Your question and a list of file names with their line counts and main declarations (about 40 KB at most), then only the files the provider asks for from that list: up to 10 files, 1,200 lines and 64 KB in all, in at most three requests. If an OpenAI-compatible API sends back something that cannot be read, that request is made once more. Secret files, git-ignored files, generated or vendored folders, links and binary files are never listed or read. The provider never reads your disk itself.
 - **Prefetch.** After an explanation is ready, Vetted explains the next change in review order in the background (one at a time), so it is ready when you get there. Small edits are checked the same way.
 - **Turn it off.** Toggle any provider off in the **AI** tab, set `agentReview.explain.automatic` to `false`, or decline the offer. A declined offer is not shown again automatically.
 

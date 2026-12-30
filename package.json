@@ -117,7 +117,12 @@
           "type": "boolean",
           "default": true,
           "scope": "application",
-          "description": "Automatically check the visible change in trusted workspaces and, when it needs explaining, show an explanation and a multiple-choice quiz. Vetted uses your enabled provider chain (Antigravity, Codex, Claude Code, OpenAI-compatible API, or editor model) with automatic fallback when one is unavailable, sending the changed lines (known secrets removed) and possibly using your plan usage or credits."
+          "description": "In trusted workspaces, automatically sum up a finished batch of changes on one card, check the visible change and, when it needs explaining, show an explanation and a multiple-choice quiz. Vetted uses your enabled provider chain (Antigravity, Codex, Claude Code, OpenAI-compatible API, or editor model) with automatic fallback when one is unavailable, sending the changed lines of the batch (known secrets removed) and possibly using your plan usage or credits."
+        },
+        "agentReview.testCommand": {
+          "type": "string",
+          "default": "",
+          "description": "Command that Run tests on the briefing runs in the project folder. Leave blank to use the project's own (npm, pnpm, yarn, bun, cargo, go or pytest)."
         },
         "agentReview.explain.prompt": {
           "type": "string",

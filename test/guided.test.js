@@ -1001,11 +1001,12 @@ test('T2.09: disposed view gets no posts and recreated view recovers draft and r
   assert.equal(wtMsg.resume.reminder, 'A is in the queue.');
 });
 
-test('the panel opens on the riskiest change, with a local explanation and no request', async () => {
+test('the panel opens on a batch briefing without a request, and on the riskiest change when a card is wanted', async () => {
   const { r, seed } = await fresh();
   await seed(project);
   r.sidebar.ready = true; r.sidebar.update();
-  const p = h.posts.at(-1).preview, c = r.byCid.get(p.cid);
+  const s = h.posts.at(-1), c = r.byCid.get(require('../src/insights').guidedOrder(r.changes)[0]), p = r.card(c.cid);
+  assert.equal(s.preview, undefined); assert.equal(s.brief.total, r.changes.length); assert.equal(s.brief.told, false);
   assert.ok(c.riskLevel); assert.notEqual(p.cid, r.changes[0].cid); // a.js sorts first by name and has no risk
   assert.ok(p.local.sections.length >= 1); assert.ok(p.local.sections.every(s => s.title && s.text));
 });

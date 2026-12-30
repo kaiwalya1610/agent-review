@@ -5,7 +5,7 @@ function client() {
   const api = acquireVsCodeApi(), root = document.getElementById('root');
   const kept = (api.getState && api.getState()) || {};
   const ui = { query: '', filter: 'all', view: kept.view || 'timeline', expanded: new Set(), collapsedSecs: new Set(), showKeys: false, kbdIndex: -1, resume: 0, last: null, overviewOpen: kept.overviewOpen === true, showAll: kept.showAll === true, dry: null, rematch: null, idFilter: null, showCard: false, announced: '', step: '', acted: '', holdUntil: 0, exp: new Map(), reveal: false, redrawing: false, amount: null, revealNode: null, open: new Set(), pane: 'inbox', mounted: false, wt: null, wtSessionId: '', wtRevision: -1, viewInstanceId: null, draftSeq: 0, askDraft: '', numDraft: '', askHint: '', sending: null, wtRows: [], scope: kept.scope === 'project' ? 'project' : 'files', format: kept.format === 'tour' ? 'tour' : 'story', aiAsked: false, lastSel: null, scrollByPane: { inbox: 0, explore: 0, insights: 0, ai: 0 },
-    sort: kept.sort || { key: 'risk', dir: -1 }, cols: new Set(kept.cols || ['lines', 'risk']), colsPinned: new Set(), narrowTable: false, picked: new Set(), page: 0, charts: {}, map: null, entered: '', ai: null, aiDrafts: {}, fontSize: 14 };
+    sort: kept.sort || { key: 'risk', dir: -1 }, cols: new Set(kept.cols || ['lines', 'risk']), colsPinned: new Set(), narrowTable: false, picked: new Set(), page: 0, charts: {}, map: null, entered: '', unfolded: new Set(), briefPlay: null, ai: null, aiDrafts: {}, fontSize: 14 };
   const applyFontSize = value => {
     const num = Number(value);
     if (!Number.isFinite(num)) return;
@@ -408,6 +408,152 @@ function client() {
     return wrap;
   }
 
+  // ---- The briefing: the whole batch as a flow drawn in pen ----
+  const RING = 'M12 2.8C17.4 2.3 21.5 6.6 21.2 12.1 20.9 17.6 16.6 21.5 11.7 21.2 6.3 20.9 2.6 16.8 2.9 11.7 3.2 6.5 7.2 2.6 13.2 3.3';
+  const SIGN = { new: 'M12 7.6v8.9M7.5 12.1l9-.2', changed: 'M7.2 13.4c1.5-3.4 3.2-3.4 4.8-1.4s3.2 2 4.8-1.4', gone: 'M8.6 8.4l6.9 7.1M15.6 8.5l-7.2 7', same: '', accepted: 'M7.4 12.4l3.2 3.3 6-7.2' };
+  SIGN.rejected = SIGN.gone; SIGN['edited since'] = SIGN.changed;
+  const STEP_MS = 420;
+  const pen = (cls, box, ...ds) => {
+    const s = svg('svg', { class: cls, viewBox: box, 'aria-hidden': 'true', ...(cls === 'bf-line' ? { preserveAspectRatio: 'none' } : {}) });
+    s.append(...ds.filter(Boolean).map(d => svg('path', { d })));
+    return s;
+  };
+  // The changes behind a step, a leftover or a peek: each opens in the editor.
+  const placeRow = p => {
+    const b = cbtn('', `bf-place${p.seen ? ' seen' : ''}`, 'openChange', p.cid, `Open ${p.where}`, { at: p.at });
+    b.append(el('span', 'mono', p.where));
+    if (p.symbol) b.append(el('span', 'dim', p.symbol));
+    return b;
+  };
+  const unfold = (key, places, count) => {
+    if (!ui.unfolded.has(key)) return null;
+    const box = el('div', 'bf-places');
+    box.append(...places.map(placeRow));
+    if (count > places.length) box.append(el('span', 'small dim', `and ${count - places.length} more in the list below`));
+    return box;
+  };
+  const unfolder = (cls, key) => {
+    const b = localBtn('', cls, key, '', () => { if (!ui.unfolded.delete(key)) ui.unfolded.add(key); draw(ui.last); });
+    b.setAttribute('aria-expanded', String(ui.unfolded.has(key)));
+    return b;
+  };
+
+  function renderFlow(f, n, told, since) { // since: ms since it began to play
+    const box = el('div', `bf-flow${told ? '' : ' parts'}`), head = el('div', 'row bf-name'), playing = since < (f.steps.length + 2) * STEP_MS;
+    head.append(el('h4', 'grow', f.name), el('span', 'mono small dim', f.count ? plural(f.count, 'change') : 'nothing left'));
+    if (told) {
+      const again = localBtn('', 'icon', `local|briefPlay|${n}`, `Play ${f.name || 'this flow'} again`, () => { ui.briefPlay = { ...ui.briefPlay, flows: { ...ui.briefPlay.flows, [n]: Date.now() } }; draw(ui.last); });
+      again.append(icon('play'));
+      head.append(again);
+    }
+    const list = el('ol', playing ? 'playing' : '');
+    f.steps.forEach((s, i) => {
+      const li = el('li', `bf-step ${s.state}${s.done ? ` done ${s.done.split(' ')[0]}` : ''}`), rail = el('span', 'bf-rail'), key = `local|briefStep|${n}|${i}`;
+      const after = e => { e.style.animationDelay = `${i * STEP_MS - since}ms`; return e; }; // a redraw halfway goes on from where it was
+      rail.append(after(pen('bf-node', '0 0 24 24', RING, SIGN[s.done || s.state])));
+      if (i < f.steps.length - 1) rail.append(pen('bf-line', '0 0 10 100', 'M5 0C2 22 8 44 5 66 3.8 78 5.6 90 5 100'), ...(told ? [pen('bf-tip', '0 0 12 8', 'M1.4 1.2L6 7 10.8 1')] : []));
+      if (playing && told && i < f.steps.length - 1) rail.append(after(el('i', 'bf-ball')));
+      const body = after(s.count ? unfolder('bf-body', key) : el('div', 'bf-body'));
+      const words = el('span', 'bf-words');
+      words.append(rich('span', 'bf-text grow', s.text));
+      if (s.state !== 'same') {
+        const n = plural(s.count, 'change'), state = s.done || s.state;
+        if (s.done) words.append(el('span', 'bf-count', s.done));
+        else if (s.count > 1) words.append(el('span', 'bf-count', String(s.count)));
+        body.title = s.count ? `${state} · ${n}` : state;
+        if (!s.done) words.append(el('span', 'sr-only', body.title)); // the sign in the margin says it to everyone else
+      }
+      body.append(words);
+      if (s.now) {
+        const pair = el('span', 'bf-swap'), to = el('span', 'bf-to');
+        to.append(icon('next'), after(el('mark', '', s.now)));
+        pair.append(el('del', '', s.was), to);
+        body.append(pair);
+      }
+      const main = el('div', 'bf-main'), places = s.count && unfold(key, s.places, s.count);
+      main.append(body);
+      if (places) main.append(places);
+      li.append(rail, main);
+      list.append(li);
+    });
+    box.append(head, list);
+    return box;
+  }
+
+  function renderTests(t) {
+    const row = el('div', 'bf-tests'), line = el('div', 'row'), running = t.status === 'running';
+    const words = { running: 'Tests are running', passed: 'Tests passed', failed: 'Tests failed', stopped: 'Tests did not finish' }[t.status];
+    const run = lead(btn(running ? 'Running' : t.status ? 'Run again' : 'Run tests', 'line', 'runTests', '', `Run ${t.command} in a terminal`), 'play');
+    run.disabled = running;
+    if (words) {
+      const said = el('span', `grow bf-said ${t.status}`, words + (t.old ? ', but the code changed since' : ''));
+      said.setAttribute('role', 'status');
+      line.append(said);
+    }
+    line.append(run);
+    if (running || t.status === 'failed') line.append(btn('Output', 'line', 'showTests', '', 'Show the terminal'));
+    const what = el('div', 'mono small dim bf-cmd', `${t.command}${t.runs ? ` → ${t.runs}` : ''}`);
+    row.append(line, what);
+    return row;
+  }
+
+  function renderBriefing(b, auto) {
+    const id = `${b.told}|${b.told ? b.title : ''}`, box = el('section', 'bf');
+    if (ui.briefPlay?.id !== id) { ui.briefPlay = { id, at: Date.now(), flows: {} }; ui.unfolded = new Set(); }
+    box.setAttribute('aria-label', 'Briefing');
+    const top = el('div', 'eyeline');
+    top.append(el('span', 'small dim grow', 'In short'));
+    if (b.fresh) top.append(btn(`${b.fresh} new since · Update`, 'link small', 'brief', '', 'Sum up the batch again, with the new changes'));
+    else if (b.told) top.append(iconBtn('redo', 'icon', 'brief', '', 'Sum up the batch again'));
+    box.append(top, rich('h3', 'bf-title', b.title));
+    if (b.loading) {
+      const wait = el('div', 'bf-wait small dim', b.told ? 'Reading the new changes' : 'Reading the whole batch. This is what changed where, for now.');
+      wait.setAttribute('role', 'status');
+      box.append(wait);
+    }
+    b.flows.forEach((f, n) => box.append(renderFlow(f, n, b.told, Date.now() - (ui.briefPlay.flows[n] || ui.briefPlay.at))));
+    for (const [key, group, words] of [['local|briefRest', b.rest, `Also ${plural(b.rest.count, 'more change')}${b.rest.text ? `: ${b.rest.text}` : ''}`], ['local|briefUnseen', b.unseen, `${plural(b.unseen.count, 'change')} the AI did not see`]]) {
+      if (!group.count) continue;
+      const more = unfolder('link small bf-rest', key), places = unfold(key, group.places, group.count);
+      more.textContent = words;
+      box.append(more);
+      if (places) box.append(places);
+    }
+    if (b.peek.length) {
+      const list = el('div', 'bf-peek');
+      list.append(el('h4', '', 'Worth a peek'));
+      for (const p of b.peek) {
+        const row = msgBtn('', p.seen ? 'seen' : '', `peek|${p.cid}`, '', { type: 'openChange', cid: p.cid, at: p.at }), words = el('span', 'grow');
+        words.append(rich('span', 'bf-say', p.say), el('span', 'mono small dim', p.where));
+        row.append(el('span', `tag risk-${p.level || 'none'}`), words, icon('turn'));
+        list.append(row);
+      }
+      box.append(list);
+    }
+    if (b.offer && b.status === 'offer') box.append(offerBox(b.offer, undefined, b.available));
+    else if (!b.told && !b.loading && (b.status || !auto)) {
+      const ask = el('div', 'bar bf-ask');
+      if (b.message) ask.append(el('span', 'small dim', b.message));
+      ask.append(btn(b.status === 'error' ? 'Try again' : 'Sum it up with AI', 'line', 'brief', '', 'Send this batch, without known secrets, to your AI provider'), localBtn('AI settings', 'link small', 'local|briefAi', 'Open the AI tab', () => switchPane('ai')));
+      box.append(ask);
+    }
+    const acts = el('div', 'bar bf-acts');
+    acts.append(
+      lead(btn(`Accept all ${b.total}`, 'main', 'acceptAll', '', `Accept all ${b.total} changes. You can undo this.`, { key: b.key }), 'check'),
+      btn('One by one', 'line', 'guidedStart', '', 'Walk through every change one at a time, riskiest first'),
+    );
+    box.append(acts);
+    if (b.tests) box.append(renderTests(b.tests));
+    if (b.told) {
+      const by = el('div', 'by');
+      by.append(attribution('Written by', b));
+      if (b.read < b.of) by.append(el('span', '', `read ${b.read} of ${b.of} closely`));
+      by.title = 'An AI wrote this from the changes, and it can be wrong.';
+      box.append(by);
+    }
+    return box;
+  }
+
   function setIdFilter(key, label, ids) {
     if (ui.idFilter && ui.idFilter.key === key) ui.idFilter = null;
     else {
@@ -559,7 +705,7 @@ function client() {
       : '';
     box.append(
       el('strong', '', `Let ${provider.label} review changes automatically?`),
-      el('p', '', `Get a worked example and quiz for changes that need one. As you review, Vetted sends it the changed code, and the related code a question needs, with known secrets removed. This covers every project you trust here and uses your ${provider.label} plan. You can turn it off at any time.${others}`),
+      el('p', '', `Get a worked example and quiz for changes that need one. As you review, Vetted sends it the changed code of the whole batch, and the related code a question needs, with known secrets removed. This covers every project you trust here and uses your ${provider.label} plan. You can turn it off at any time.${others}`),
     );
     const acts = el('div', 'bar');
     acts.append(
@@ -1837,13 +1983,16 @@ function client() {
     // Screen-reader announcement of the guided position (live region lives outside root)
     const announce = card && guide.active
       ? `Change ${card.position ? `${card.position.index + 1} of ${card.position.total}` : ''}: ${card.label || ''} ${card.symbol || ''}`.replace(/\s+/g, ' ').trim()
-      : guide.active && guide.done ? 'Guided review finished' : '';
+      : guide.active && guide.done ? 'Guided review finished' : !card && s.brief?.told ? `In short: ${s.brief.title}` : '';
     const lv = document.getElementById('ar-live');
     if (lv && lv !== root && ui.announced !== announce && ui.pane === 'inbox') { lv.textContent = announce; ui.announced = announce; }
 
     if (files) {
       const startBtn = () => lead(btn(guide.resume || (guide.active && !guide.done) ? 'Resume guided review' : 'Start guided review', 'main', 'guidedStart', '', 'Walk through every change one at a time, riskiest first'), 'play');
-      if (!card) {
+      const plain = !ui.query && !ui.idFilter && ui.filter === 'all' && !guide.active;
+      if (s.brief && !card && plain) ex().append(renderBriefing(s.brief, s.autoExplain));
+      if (s.brief && card && !guide.active) ex().append(lead(localBtn('In short', 'link small bf-back', 'local|toBrief', 'Back to the briefing', () => { ui.showCard = false; draw(ui.last); }), 'back'));
+      if (!card && !s.brief) {
         const cta = el('div', 'cta');
         cta.append(
           startBtn(),

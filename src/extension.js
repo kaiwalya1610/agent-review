@@ -28,6 +28,8 @@ const {
   activeDefaultLabel,
 } = require('./explain/providers');
 const { buildExplainPrompt, contextAround } = require('./explain/prompt');
+const BRIEF = require('./briefing');
+const { findTestCommand, runTests } = require('./test-run');
 const { describeChange, countLines, validateExampleImport, copyExampleJson } = require('./walkthrough/blocks');
 const { sourceStops, matchesSource } = require('./walkthrough/stops');
 const { askProject, pinFirst, readLines, SKIP_DIRS } = require('./walkthrough/project');
@@ -128,6 +130,12 @@ class Review {
     this.aiTestAborts = new Map();
     this.aiNotice = '';
     this.prefetchJob = null; // { key, ac, promise }: the next change being explained ahead of time
+    this.brief = null;       // { cids, status, payload, provider, … }: the last briefing and the changes it was written about
+    this.briefJob = null;    // { ac, cids }: the briefing being written
+    this.briefSettle = 10 * 1000; // an agent pauses between edits, so a batch counts as finished only after this much quiet
+    this.testCommand = null; // { root, command, runs } for the project with the most changes
+    this.testRun = null;     // { status, cids, changed }: changed once the code on disk is no longer what was tested
+    this.verdicts = new Map(); // cid -> accept or reject, for changes that left the review since the last batch began
     this.paneMode = 'inbox';
     this.tourNavigating = false;
     this.runtime = null;
@@ -561,7 +569,9 @@ class Review {
   }
   async user(uri, fn) {
     const m = this.find(uri);
-    if (m) await fn(m.tracker, m.rel, m.root);
+    if (!m) return;
+    if (this.testRun) this.testRun.changed = true;
+    await fn(m.tracker, m.rel, m.root);
   }
   async created(uri) {
     const st = await vscode.workspace.fs.stat(uri).then(s => s, () => null);
@@ -646,6 +656,7 @@ class Review {
     if (all.length) this.recapDismissed = false;
     this.reconcile(all);
     this.summary = all;
+    if (this.changes.length > 1) await this.lookForTests();
     this.summaryByPath = new Map([...all].reverse().map(f => [f.uri.fsPath, f])); // the first match wins
     this.decided = all.length ? decided : 0;
     const changes = all.reduce((n, f) => n + f.changes, 0);
@@ -735,7 +746,8 @@ class Review {
       };
       changes.push(c); byCid.set(c.cid, c);
     }));
-    if (!prev.size && changes.length && !this.replaying) this.session = freshSession();
+    if (!prev.size && changes.length && !this.replaying) { this.session = freshSession(); this.verdicts.clear(); this.testRun = this.testRun?.status === 'running' ? this.testRun : null; }
+    for (const cid of byCid.keys()) this.verdicts.delete(cid); // waiting again after an undo
     const fresh = changes.filter(c => !prev.has(c.cid)), touched = new Set(fresh.map(c => c.fileId));
     // A change that left without a new one beside it was decided: note what stays open.
     for (const c of prev.values()) {
@@ -906,7 +918,10 @@ class Review {
     this.announceTimer = setTimeout(async () => {
       if (!this.summary.length) return;
       const pick = await vscode.window.showInformationMessage(`An agent changed ${plural(this.summary.length, 'file')}.`, 'Review', 'Accept all');
-      if (pick === 'Review') { await vscode.commands.executeCommand('agentReview.sidebar.focus'); await vscode.commands.executeCommand('agentReview.next'); }
+      if (pick === 'Review') {
+        await vscode.commands.executeCommand('agentReview.sidebar.focus');
+        if (this.changes.length < 2) await vscode.commands.executeCommand('agentReview.next'); // a batch starts at its briefing
+      }
       if (pick === 'Accept all') await vscode.commands.executeCommand('agentReview.acceptAll');
     }, 2000);
   }
@@ -1365,6 +1380,98 @@ class Review {
     return prompt;
   }
 
+  // ---- The briefing: what a whole batch does, on one card ----
+  // Plain data for the card, or null when a single change can speak for itself.
+  briefing() {
+    if (this.changes.length < 2) return null;
+    const key = BRIEF.batchKey(this.changes), b = this.brief;
+    if (this.localBrief?.key !== key) this.localBrief = { key, payload: BRIEF.localBriefing(this.changes) };
+    // An answer stays while its changes are decided one by one; its steps are ticked off instead.
+    const told = b?.status === 'ready' && this.changes.some(c => b.cids.has(c.cid)), { title, flows, rest, peek } = told ? b.payload : this.localBrief.payload;
+    const live = cids => cids.filter(cid => this.byCid.has(cid));
+    // What became of a step with nothing left to decide. An edited change is a new change, not a decided one.
+    const fate = cids => {
+      if (!cids.length || live(cids).length) return '';
+      const how = cids.map(cid => this.verdicts.get(cid));
+      return how.includes('reject') ? 'rejected' : how.every(v => v === 'accept') ? 'accepted' : 'edited since';
+    };
+    const shown = new Set(flows.flatMap(f => f.steps.flatMap(s => s.cids))), other = this.changes.filter(c => !shown.has(c.cid) && (!told || b.cids.has(c.cid)));
+    const place = c => ({ cid: c.cid, at: atOf(c), where: `${path.basename(c.path)}:${c.ann.lineStart + 1}`, symbol: c.symbol, level: c.riskLevel, seen: this.seen.has(c.cid) });
+    const places = cids => ({ count: cids.length, places: cids.slice(0, 8).map(cid => place(this.byCid.get(cid))) });
+    const run = this.testRun;
+    return {
+      key, told, title, total: this.changes.length,
+      flows: flows.map(f => ({
+        name: f.name, count: new Set(live(f.steps.flatMap(s => s.cids))).size,
+        steps: f.steps.map(({ cids, ...s }) => ({ ...s, ...places(live(cids)), done: fate(cids) })),
+      })),
+      rest: { text: rest, ...places(other.filter(c => !told || b.named.has(c.cid)).map(c => c.cid)) },
+      unseen: places(told ? other.filter(c => !b.named.has(c.cid)).map(c => c.cid) : []), // the model's words must not cover these
+      peek: BRIEF.peeks(peek, this.changes).filter(p => this.byCid.has(p.cid)).map(p => ({ ...place(this.byCid.get(p.cid)), say: p.say })),
+      fresh: told ? this.changes.filter(c => !b.cids.has(c.cid)).length : 0,
+      loading: !!this.briefJob,
+      ...(told ? { provider: b.provider, fallbackFrom: b.fallbackFrom, read: b.read, of: b.cids.size } : {}),
+      ...(!this.briefJob && b && b.status !== 'ready' ? { status: b.status, message: b.message, offer: b.provider, available: b.available } : {}),
+      tests: this.testCommand && { command: this.testCommand.command, runs: this.testCommand.runs, status: run?.status || '',
+        old: !!run && (run.changed || this.changes.some(c => !run.cids.has(c.cid)) || [...run.cids].some(cid => !this.byCid.has(cid) && this.verdicts.get(cid) !== 'accept')) },
+    };
+  }
+  // Asks for a briefing once the agent has gone quiet and enough is new. The sidebar calls this whenever it draws.
+  // Never twice about the same changes: a failure waits for the reader or for new changes.
+  scheduleBriefing() {
+    clearTimeout(this.briefTimer);
+    if (this.changes.length < 2 || this.inExplore() || !this.sidebar.view?.visible || !this.cfg('explain.automatic', true)) return;
+    const covered = this.briefJob?.cids || this.brief?.tried || this.brief?.cids;
+    if (covered && this.changes.filter(c => !covered.has(c.cid)).length * 4 < covered.size) return; // a small addition is counted on the card and left to the reader
+    const last = Math.max(0, ...[...this.folders.values()].map(f => f.tracker.lastActivity || 0));
+    this.briefTimer = setTimeout(() => this.requestBriefing().catch(e => this.log(e)), Math.max(600, last + this.briefSettle - Date.now()));
+    this.briefTimer.unref?.();
+  }
+  async requestBriefing(interactive = false) {
+    clearTimeout(this.briefTimer);
+    if (this.changes.length < 2) return;
+    this.briefJob?.ac.abort();
+    const { ids, named, read, data } = BRIEF.briefingInput(this.changes), asked = new Map(this.byCid);
+    const job = this.briefJob = { ac: new AbortController(), cids: new Set(asked.keys()) };
+    this.sidebar.update();
+    const result = ids.size
+      ? await explain(vscode, this.context, this.explanationConfig(), { mode: 'feature', question: 'What does this batch of changes do?', evidence: [] }, job.ac.signal, interactive, {
+        deep: true, timeoutMs: 120_000, round: { instructions: BRIEF.INSTRUCTIONS, validate: raw => BRIEF.readBriefing(raw, ids, asked), data, repair: true },
+      })
+      : { status: 'local', message: 'These changes are in files that are never sent.' };
+    if (this.briefJob !== job) return;
+    this.briefJob = null;
+    // Better the last good answer with new changes counted on it than an error in its place.
+    if (result.status !== 'ready' && this.brief?.status === 'ready' && this.changes.some(c => this.brief.cids.has(c.cid))) {
+      this.brief.tried = job.cids;
+      vscode.window.setStatusBarMessage(`Vetted: ${result.message || 'the briefing was not updated'}`, 6000);
+    } else this.brief = { ...result, cids: job.cids, named, read };
+    this.sidebar.update();
+  }
+  dropBriefing() {
+    clearTimeout(this.briefTimer);
+    this.briefJob?.ac.abort();
+    this.briefJob = this.brief = null;
+  }
+  async lookForTests() {
+    const count = new Map();
+    for (const c of this.changes) count.set(c.root, (count.get(c.root) || 0) + 1);
+    const [root] = [...count].sort((a, b) => b[1] - a[1])[0];
+    this.testCommand = await findTestCommand(root, String(this.cfg('testCommand', '') || ''));
+  }
+  // Only ever on a click: the command and what it runs are the project's own, and the agent may have written them.
+  async runTests() {
+    if (!this.testCommand || this.testRun?.status === 'running') return;
+    if (!vscode.workspace.isTrusted) return vscode.window.setStatusBarMessage('Trust this workspace to run its tests', 4000);
+    const run = this.testRun = { status: 'running', cids: new Set(this.byCid.keys()), changed: false };
+    this.sidebar.update();
+    try {
+      const code = await runTests(vscode, this.testCommand);
+      run.status = code === undefined ? 'stopped' : code === 0 ? 'passed' : 'failed';
+    } catch (e) { run.status = 'stopped'; this.fail(e); } // the button has to come back
+    this.sidebar.update();
+  }
+
   // ---- "Why?" explanations ----
   explainContext(t) {
     const h = t.hunk, f = t.fMeta, text = f.text || '';
@@ -1498,11 +1605,13 @@ class Review {
     }
     await this.files(action, list, { label });
   }
-  async all(action) {
+  // key: the batch the reader was looking at. When something else came in, nothing is decided and the card shows it first.
+  async all(action, key) {
     await this.flushAll();
     await this.refresh();
     const list = [...this.summary];
     if (!list.length) return;
+    if (key !== undefined && key !== BRIEF.batchKey(this.changes)) return vscode.window.setStatusBarMessage('The changes were just updated. Take another look, then accept.', 6000);
     if (action === 'reject') {
       const n = list.reduce((a, f) => a + f.changes, 0);
       const ok = await vscode.window.showWarningMessage(`Reject ${plural(n, 'change')} in ${plural(list.length, 'file')}?`,
@@ -1623,6 +1732,7 @@ class Review {
   }
   // Every accept and reject ends here, whatever started it.
   record(action, list) {
+    for (const { c } of list) this.verdicts.set(c.cid, action);
     if (action === 'accept') return this.accepted(list);
     const dropped = new Set();
     for (const { c } of list) {
@@ -1972,6 +2082,7 @@ class Review {
       overview: this.overviewData || null,
       guide: { active: g.active, index: Math.max(0, g.order.indexOf(g.cid)), total: g.active ? g.order.length : this.changes.length, cid: g.active ? g.cid : null, done: g.active && g.done, resume: !g.active && g.order.length > 0 },
       card: shown ? this.card(shown) : null,
+      brief: this.briefing(),
       autoCleanup: !!this.cfg('autoCleanup', true),
       stats,
       writing: this.writing,
@@ -2041,7 +2152,10 @@ class Review {
         const [root, p] = String(msg.id).split('\0');
         return root && p && this.adopt(root, p);
       }
-      case 'acceptAll': return this.all('accept');
+      case 'acceptAll': return this.all('accept', msg.key);
+      case 'brief': return this.requestBriefing(true);
+      case 'runTests': return this.runTests();
+      case 'showTests': return vscode.commands.executeCommand('workbench.action.terminal.focus');
       case 'rejectAll': return this.all('reject');
       case 'undo': return this.undo(msg.batchId);
       case 'redo': return this.redo(msg.batchId);
@@ -2257,8 +2371,10 @@ class Review {
   resetExplanations() {
     this.explanations.clear();
     this.cancelExplanation();
+    this.dropBriefing();
     this.sidebar.postExplanationReset();
     this.redrawAnswers();
+    this.sidebar.update();
   }
   // Lenses and hovers show cached answers, so they are redrawn when the cache changes.
   redrawAnswers() {
@@ -3554,6 +3670,7 @@ class Review {
         else if (msg.mode === 'inbox') {
           this.leaveExplore();
           this.sidebar.postWalkthrough(this.wt.project());
+          this.scheduleBriefing();
         }
         return;
       case 'resumeReview':

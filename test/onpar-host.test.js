@@ -91,7 +91,7 @@ const until = async fn => { for (let i = 0; i < 300; i++) { if (fn()) return; aw
 const src = (name, n) => `function ${name}(attempt) {\n  return attempt < ${n};\n}\n`;
 const FILES = Object.fromEntries(['a', 'b', 'c'].map(n => [`${n}.js`, [src(n, 3), src(n, 5)]]));
 
-let Review;
+let Review, last;
 async function project(files = FILES, { git } = {}) {
   if (!Review) Review = (await activate({ subscriptions: [], storageUri: uri(fs.mkdtempSync(path.join(os.tmpdir(), 'art-op0-'))) })).constructor;
   Object.assign(h, { posts: [], statuses: [], shown: [], threads: [], packets: [], reply: ANSWER, delay: 0, clip: '', panels: [] });
@@ -105,7 +105,10 @@ async function project(files = FILES, { git } = {}) {
     secrets: { get: async k => secrets.get(k), store: async (k, v) => { secrets.set(k, v); }, delete: async k => { secrets.delete(k); } },
     languageModelAccessInformation: { canSendRequest: () => true },
   };
-  const r = new Review(context);
+  // Packets and posts are shared, so the project before this one goes quiet, and no briefing starts unless a test wants one.
+  if (last) { last.sidebar.view = undefined; last.dropBriefing(); }
+  const r = last = new Review(context);
+  r.briefSettle = 1e8;
   r.sidebar.ready = true;
   r.sidebar.view = { visible: true, webview: { postMessage: m => { h.posts.push(m); return true; } } };
   await r.addRoot(root, {});
@@ -493,6 +496,8 @@ test('with automatic explanations off, a card the sidebar shows counts as read',
   assert.equal(r.read.size, 0);
   r.sidebar.ready = true;
   r.sidebar.update();
+  assert.equal(r.read.size, 0); // a briefing names the changes, it does not show them
+  r.sidebar.postFocus(r.card(shown));
   assert.deepEqual([...r.read], [shown]);
   r.sidebar.postFocus(r.card(other));
   r.sidebar.reveal(p.change('c.js').cid);
@@ -1460,4 +1465,120 @@ test('3.7: editorCursor excludes the trailing line when a non-empty selection en
   const origDoc = { uri: r.baseUri(fileUri), getText: () => 'a\nb\nc\nd\n', isDirty: false };
   vs.window.activeTextEditor = { document: origDoc, selection: new Selection(0, 0, 2, 0) };
   assert.deepEqual(r.editorCursor(fileUri, modDoc), { hasFocus: true, side: 'original', ed: vs.window.activeTextEditor, line: 2, start: 0, end: 1, isEmpty: false });
+});
+
+// ---- The briefing ----
+const BRIEFED = { title: 'Retries stop at five', flows: [{ name: 'Retry', steps: [{ text: 'a stops later', state: 'changed', was: 'attempt < 3', now: 'attempt < 5', changes: ['c1'] }, { text: 'b stops later', state: 'changed', changes: ['c2'] }] }], rest: 'the same in c', peek: [{ change: 'c2', say: 'Longer waits' }] };
+const lastState = () => h.posts.filter(m => m.groups).at(-1);
+
+test('a finished batch is summed up once, and accepting parts of it ticks them off without asking again', async () => {
+  const p = await project(), { r } = p;
+  h.reply = BRIEFED; r.briefSettle = 0;
+  r.sidebar.update();
+  await until(() => r.brief?.status === 'ready' && lastState().brief.told);
+  let b = lastState().brief;
+  assert.equal(h.packets.length, 1);
+  assert.deepEqual([b.title, b.total, b.fresh, b.rest.count, b.rest.text, b.provider], ['Retries stop at five', 3, 0, 1, 'the same in c', 'Fake']);
+  assert.deepEqual(b.flows[0].steps.map(s => [s.text, s.now, s.count, s.places[0].where, s.done]), [['a stops later', 'attempt < 5', 1, 'a.js:2', ''], ['b stops later', undefined, 1, 'b.js:2', '']]);
+  assert.deepEqual(b.peek.map(x => [x.where, x.say]), [['b.js:2', 'Longer waits']]);
+  await r.file('accept', p.change('a.js').uri);
+  b = lastState().brief;
+  assert.deepEqual([b.told, b.total, b.flows[0].count], [true, 2, 1]);
+  assert.deepEqual(b.flows[0].steps.map(s => s.done), ['accepted', '']);
+  await new Promise(done => setTimeout(done, 700));
+  assert.equal(h.packets.length, 1);
+});
+test('Accept all from the card takes only the batch that was on it', async () => {
+  const p = await project(), { r } = p, seen = r.briefing().key;
+  p.write('a.js', src('a', 9)); await p.t.changed(['a.js']);
+  await r.act({ type: 'acceptAll', key: seen });
+  assert.equal(r.changes.length, 3); assert.match(h.statuses.at(-1), /just updated/);
+  await r.act({ type: 'acceptAll', key: r.briefing().key });
+  assert.equal(r.changes.length, 0);
+});
+test('new changes are counted on the briefing, and a lot of them get a new one', async () => {
+  const files = Object.fromEntries('abcdefgh'.split('').map(x => [`${x}.js`, [src(x, 3), src(x, 5)]])), p = await project(files), { r } = p;
+  h.reply = BRIEFED; r.briefSettle = 0;
+  await r.requestBriefing();
+  p.write('h.js', src('h', 9)); await p.t.changed(['h.js']); await r.refresh();
+  assert.equal(lastState().brief.fresh, 1); assert.equal(h.packets.length, 1);
+  for (const x of 'fg') p.write(`${x}.js`, src(x, 9));
+  await p.t.changed(['f.js', 'g.js']); await r.refresh();
+  await until(() => h.packets.length === 2 && !r.briefJob);
+  assert.equal(lastState().brief.fresh, 0);
+});
+test('a briefing that fails is not asked for again by itself, and another provider starts over', async () => {
+  const p = await project(), { r } = p;
+  h.reply = 'no'; r.briefSettle = 0;
+  r.sidebar.update();
+  await until(() => r.brief && !r.briefJob);
+  const b = lastState().brief;
+  assert.deepEqual([b.told, b.status, b.loading], [false, 'error', false]); assert.ok(b.message); assert.ok(b.flows.length);
+  r.sidebar.update(); await new Promise(done => setTimeout(done, 700));
+  assert.equal(h.packets.length, 1);
+  h.reply = BRIEFED; r.resetExplanations();
+  await until(() => r.brief?.status === 'ready');
+});
+test('a failed update keeps the old briefing and is not tried over and over', async () => {
+  const p = await project(), { r } = p;
+  h.reply = BRIEFED; r.briefSettle = 0;
+  await r.requestBriefing();
+  h.reply = 'no'; h.packets = [];
+  for (const x of ['b', 'c']) p.write(`${x}.js`, src(x, 9));
+  await p.t.changed(['b.js', 'c.js']); await r.refresh();
+  await until(() => h.packets.length === 1 && !r.briefJob);
+  await new Promise(done => setTimeout(done, 1500));
+  const b = lastState().brief;
+  assert.equal(h.packets.length, 1); assert.deepEqual([b.told, b.fresh], [true, 2]);
+  assert.deepEqual(b.flows[0].steps.map(s => s.done), ['', 'edited since']); // b was rewritten, nobody decided it
+  await r.file('reject', p.change('a.js').uri);
+  h.reply = BRIEFED;
+});
+test('a secret file is counted apart, and a step shown twice is counted once', async () => {
+  const p = await project(), { r } = p;
+  h.reply = { ...BRIEFED, flows: [{ name: 'x', steps: [BRIEFED.flows[0].steps[0], { ...BRIEFED.flows[0].steps[0], text: 'again' }] }] };
+  await r.requestBriefing();
+  r.brief.named.delete(p.change('c.js').cid); // as briefingInput leaves out a file that is never sent
+  const b = r.briefing();
+  assert.equal(b.flows[0].count, 1); assert.deepEqual(b.unseen.places.map(x => x.where), ['c.js:2']); assert.deepEqual(b.rest.places.map(x => x.where), ['b.js:2']);
+});
+test('a rejected step says so', async () => {
+  const p = await project(), { r } = p;
+  h.reply = BRIEFED; await r.requestBriefing();
+  await r.file('reject', p.change('b.js').uri);
+  assert.deepEqual(r.briefing().flows[0].steps.map(s => s.done), ['', 'rejected']);
+  await r.undo();
+  assert.deepEqual(r.briefing().flows[0].steps.map(s => s.done), ['', '']);
+});
+test('with automatic explanations off, a briefing is written only when asked for', async () => {
+  const p = await project(), { r } = p;
+  r.cfg = (key, fallback) => key === 'explain.automatic' ? false : fallback;
+  h.reply = BRIEFED; r.briefSettle = 0; r.sidebar.update();
+  await new Promise(done => setTimeout(done, 700));
+  assert.equal(h.packets.length, 0);
+  await r.act({ type: 'brief' });
+  assert.equal(lastState().brief.told, true);
+});
+test('tests run on a click only, and their result goes stale with the code', async () => {
+  const p = await project({ ...FILES, 'package.json': ['{}\n', '{"scripts":{"test":"node --test"}}\n'] }), { r } = p, ran = [];
+  let ended;
+  Object.assign(vs, { Task: class { constructor(...a) { this.run = a[4]; } }, TaskScope: {}, TaskRevealKind: {}, ShellExecution: class { constructor(command, o) { Object.assign(this, { command }, o); } } });
+  vs.tasks = { onDidEndTaskProcess: f => { ended = f; return disp; }, onDidEndTask: on, executeTask: async t => { ran.push(t); return t; } };
+  const tests = () => lastState().brief.tests;
+  r.sidebar.update();
+  assert.deepEqual([tests().command, tests().runs, tests().status, ran.length], ['npm test', 'node --test', '', 0]);
+  for (const [exitCode, status] of [[0, 'passed'], [1, 'failed']]) {
+    ran.length = 0;
+    const run = r.act({ type: 'runTests' });
+    await until(() => ran.length); assert.deepEqual([ran[0].run.command, ran[0].run.cwd, tests().status], ['npm test', p.root, 'running']);
+    await r.act({ type: 'runTests' }); assert.equal(ran.length, 1); // a second press while it runs
+    await new Promise(setImmediate);
+    ended({ execution: 'another task', exitCode: 9 }); ended({ execution: ran[0], exitCode });
+    await run; assert.deepEqual([tests().status, tests().old], [status, false]);
+  }
+  p.write('a.js', src('a', 9)); await p.t.changed(['a.js']); await r.refresh();
+  assert.equal(tests().old, true);
+  vs.workspace.isTrusted = false; ran.length = 0;
+  try { await r.act({ type: 'runTests' }); } finally { vs.workspace.isTrusted = true; }
+  assert.equal(ran.length, 0);
 });

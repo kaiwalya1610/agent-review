@@ -51,11 +51,11 @@ test('draws header, progress, file names as text, and flags', () => {
   const bar = p.root.all().find(n => n.attrs.role === 'progressbar'); assert.equal(bar.attrs['aria-valuetext'], '4 of 9 decided');
   assert.ok(t.includes('<img src=x onerror=1>.py')); assert.match(t, /check/); assert.match(t, /\+2 −1 · 2 changes · src/);
 });
-test('buttons send only the action and the file id; no bulk accept/reject anywhere', () => {
+test('buttons send only the action and the file id; bulk accept only from a briefing, bulk reject nowhere', () => {
   const p = page(); p.draw(state({ ignored: [{ id: 'r\0l', name: 'l' }] })); for (const a of ['accept', 'reject', 'ignore', 'open']) p.click(a, 'r\0a.py'); p.click('undo'); p.click('unignore', 'r\0l');
   assert.deepEqual(sentTypes(p), ['ready', 'accept', 'reject', 'ignore', 'open', 'undo', 'unignore']);
   const keys = p.root.all().map(n => n.dataset.key || ''); assert.ok(!keys.some(k => /^(acceptAll|rejectAll|acceptGroup|rejectGroup)\|/.test(k)));
-  assert.ok(!/acceptAll|rejectAll|acceptGroup|rejectGroup/.test(pageScript()));
+  assert.ok(!/rejectAll|acceptGroup|rejectGroup/.test(pageScript()));
 });
 test('gear sends manageStorage, ellipsis sends moreActions, and both have aria-labels', () => {
   const p = page(); p.draw(state({ groups: [] }));
@@ -1352,4 +1352,46 @@ test('2.9c: a second press of Ask while the first is being sent is ignored until
   wtDraw(p, { revision: 3, status: 'ready', view: { title: 'why six?', explanation: 'Done' } });
   p.clickKey('wt|go');
   assert.equal(asks().length, 3);
+});
+
+// ---- The briefing ----
+const place = (cid, where, o) => ({ cid, at: 3, where, symbol: 'pay', level: null, seen: false, ...o });
+const brief = o => ({
+  key: 'k1', told: true, title: 'Refunds over 500 need a `manager`', total: 34, fresh: 0, loading: false, provider: 'Claude Code', read: 20, of: 34, rest: { text: 'import order', count: 1, places: [place('c5', 'z.js:1')] }, unseen: { count: 2, places: [] },
+  flows: [{ name: 'Refund', count: 3, steps: [
+    { text: 'Customer asks', state: 'same', count: 0, places: [], done: '' }, { text: 'Amount <b>check</b>', state: 'changed', was: 'over 1000', now: 'over 500', count: 2, places: [place('c1', 'pay.js:4'), place('c2', 'pay.js:9')], done: '' },
+    { text: 'Manager approves', state: 'new', count: 1, places: [place('c3', 'ok.js:1')], done: '' }] }],
+  peek: [place('c3', 'ok.js:1', { say: 'Empty amount skips it', level: 'critical' })], tests: { command: 'npm test', runs: 'node --test', status: '', old: false }, ...o });
+const briefed = o => state({ autoExplain: true, brief: brief(o) });
+
+test('a batch opens on its briefing: a step unfolds its changes, a peek opens one, Accept all names the batch', () => {
+  const p = page(); p.draw(briefed()); const text = p.root.textContent;
+  assert.match(text, /In shortRefunds over 500 need a manager/); assert.match(text, /Amount <b>check<\/b>/); assert.match(text, /Also 1 more change: import order/); assert.match(text, /read 20 of 34 closely/); assert.match(text, /2 changes the AI did not see/);
+  assert.equal(p.find('guidedStart').textContent, 'One by one');
+  assert.doesNotMatch(text, /pay\.js:9/);
+  p.clickKey('local|briefStep|0|1'); assert.equal(p.byKey('local|briefStep|0|1').attrs['aria-expanded'], 'true');
+  p.click('openChange', 'c2'); assert.deepEqual(p.sent.at(-1), { type: 'openChange', cid: 'c2', at: 3 });
+  p.clickKey('peek|c3'); assert.deepEqual(p.sent.at(-1), { type: 'openChange', cid: 'c3', at: 3 });
+  p.click('acceptAll'); assert.equal(p.sent.at(-1).type, 'acceptAll'); assert.equal(p.sent.at(-1).key, 'k1');
+  p.draw({ ...briefed(), card: card() }); p.draw({ kind: 'focus', card: card() });
+  assert.doesNotMatch(p.root.textContent, /Worth a peek/); p.clickKey('local|toBrief'); assert.match(p.root.textContent, /Worth a peek/);
+});
+test('the flow plays once, goes on through a redraw and plays again on request', () => {
+  const p = page(), balls = () => p.root.all().filter(x => x.className === 'bf-ball'), now = Date.now; let t = 1e6; Date.now = () => t;
+  try {
+    p.draw(briefed()); assert.equal(balls().length, 2); assert.deepEqual(balls().map(b => b.style.animationDelay), ['0ms', '420ms']);
+    t += 300; p.draw(briefed()); assert.deepEqual(balls().map(b => b.style.animationDelay), ['-300ms', '120ms']);
+    t += 9000; p.draw(briefed()); assert.equal(balls().length, 0);
+    p.clickKey('local|briefPlay|0'); assert.equal(balls().length, 2);
+  } finally { Date.now = now; }
+});
+test('the briefing says what it is waiting for, what is new and how the tests went', () => {
+  const p = page(), t = o => ({ ...brief().tests, ...o });
+  p.draw(briefed({ told: false, loading: true })); assert.match(p.root.textContent, /Reading the whole batch/); assert.equal(p.byKey('local|briefPlay|0'), undefined);
+  p.draw(briefed({ told: false, status: 'error', message: 'Timed out' })); assert.match(p.root.textContent, /Timed out/); assert.equal(p.find('brief').textContent, 'Try again');
+  p.draw(briefed({ told: false, status: 'offer', offer: { id: 'claude', label: 'Claude Code' }, available: [] })); assert.match(p.root.textContent, /Let Claude Code review changes automatically/);
+  p.draw(briefed({ fresh: 2 })); assert.equal(p.find('brief').textContent, '2 new since · Update');
+  p.draw(briefed({ tests: t({ status: 'running' }) })); assert.equal(p.find('runTests').disabled, true);
+  p.draw(briefed({ tests: t({ status: 'failed', old: true }) })); assert.match(p.root.textContent, /Tests failed, but the code changed since/); assert.ok(p.find('showTests'));
+  p.draw(briefed({ tests: null })); assert.equal(p.find('runTests'), undefined);
 });
