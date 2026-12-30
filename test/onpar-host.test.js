@@ -73,7 +73,7 @@ const vs = {
     createFileSystemWatcher: p => ({ onDidChange: f => (h.watchers.push({ pattern: p.pattern, fire: f }), disp), onDidCreate: on, onDidDelete: on, dispose() {} }),
     registerTextDocumentContentProvider: on, onWillSaveTextDocument: on, onDidSaveTextDocument: on, onDidSaveNotebookDocument: on,
     onDidChangeTextDocument: on, onDidCreateFiles: on, onDidDeleteFiles: on, onDidRenameFiles: on, onDidChangeWorkspaceFolders: on,
-    onDidChangeConfiguration: on, openTextDocument: async o => o, findFiles: async () => [],
+    onDidChangeConfiguration: on, openTextDocument: async o => ({ ...o, uri: o, getText: () => fs.readFileSync(o.fsPath, 'utf8') }), findFiles: async () => [],
   },
 };
 const load = Module._load; Module._load = (n, ...a) => (n === 'vscode' ? vs : load(n, ...a));
@@ -1039,4 +1039,425 @@ test('code on a page is pinned in the real file, and the story can be finished, 
   r.closeStory();
   await new Promise(done => setTimeout(done, 700));
   assert.deepEqual([r.wt.project().saved, await r.shelf.list()], [[], []]);
+});
+
+test('2.1: editing code aborts a tour being written and posts stale once, while a story outlives the edit', async () => {
+  const p = await project(), { r } = p;
+  let resolveTour;
+  h.reply = () => new Promise(res => { resolveTour = res; });
+  const target = { targetId: 't1', kind: 'selection', root: p.root, rel: 'a.js', side: 'new', label: 'a.js:1-3', startLine: 1, endLine: 3, start: { line: 0, character: 0 }, end: { line: 2, character: 1 }, selectedText: src('a', 5).trimEnd() };
+  r.enterExplore({ fresh: true, target });
+  const tourAsk = r.handleWalkthrough({ action: 'explore', question: 'what is this?' });
+  await until(() => h.packets.length === 1);
+  const wtPosts = () => h.posts.filter(m => m.kind === 'walkthrough');
+  const before = wtPosts().length;
+  const ac = r.genAbort;
+  assert.ok(ac);
+
+  // First edit aborts the tour and posts stale once; second edit while already stale does not repost.
+  try {
+    r.envChanged({ kind: 'buffer', root: p.root, rel: 'a.js', version: 2 });
+    assert.equal(ac.signal.aborted, true);
+    assert.equal(r.genAbort, null);
+    assert.equal(wtPosts().length, before + 1);
+    assert.equal(wtPosts().at(-1).status, 'stale');
+    r.envChanged({ kind: 'buffer', root: p.root, rel: 'a.js', version: 3 });
+    assert.equal(wtPosts().length, before + 1);
+  } finally { resolveTour(ANSWER); }
+  await tourAsk;
+  assert.equal(wtPosts().at(-1).status, 'stale');
+
+  // Story outlives an edit made while it is being written: waiting card stays up and story finishes.
+  let resolveStory;
+  h.reply = packet => packet.instructions === writer(false) ? new Promise(res => { resolveStory = res; }) : `<p>page ${packet.page}</p>`;
+  const storyAsk = askStory(p);
+  await until(() => resolveStory);
+  try {
+    assert.equal(r.wt.status, 'waiting');
+    r.envChanged({ kind: 'buffer', root: p.root, rel: 'a.js', version: 4 });
+    assert.equal(r.wt.status, 'waiting');
+    assert.ok(r.genAbort && !r.genAbort.signal.aborted);
+  } finally { resolveStory(STORY); }
+  await storyAsk;
+  assert.equal(r.wt.status, 'ready');
+  assert.equal(r.wt.view.story, true);
+  r.closeStory();
+});
+
+const picked = (p, selectedText, over = {}) => ({ targetId: 't1', kind: 'selection', root: p.root, rel: 'a.js', side: 'new', label: 'a.js:1-3', startLine: 1, endLine: 3, start: { line: 0, character: 0 }, end: { line: 2, character: 1 }, selectedText, ...over });
+
+test('a selection is read again for every question: edited in place, moved, and moved among twins', async t => {
+  const p = await project(), { r } = p, { openTextDocument } = vs.workspace, now = src('a', 5).trimEnd();
+  t.after(() => { vs.workspace.openTextDocument = openTextDocument; });
+  vs.workspace.openTextDocument = async u => p.doc(path.relative(p.root, u.fsPath));
+  const sent = () => { const { evidence: [e] } = JSON.parse(h.packets.at(-1)); return [e.startLine, e.endLine, e.text]; };
+  r.enterExplore({ fresh: true, target: picked(p, now) });
+  await r.handleWalkthrough({ action: 'explore', question: 'what is this?' });
+  assert.deepEqual(sent(), [1, 3, now]);
+
+  p.write('a.js', src('a', 7));
+  await r.handleWalkthrough({ action: 'retry' });
+  assert.deepEqual(sent(), [1, 3, src('a', 7).trimEnd()]);
+
+  // Two lines above it: the same words are found again, also by a question typed next.
+  p.write('a.js', `// one\n// two\n${src('a', 7)}`);
+  await r.handleWalkthrough({ action: 'explore', question: 'and why seven?' });
+  assert.deepEqual(sent(), [3, 5, src('a', 7).trimEnd()]);
+
+  // The same line stands in two functions: the nearer one is meant.
+  const twin = '  return attempt < 5;';
+  p.write('a.js', src('a', 5) + src('b', 5));
+  r.enterExplore({ fresh: true, target: picked(p, twin, { startLine: 5, endLine: 5, start: { line: 4, character: 0 }, end: { line: 4, character: twin.length } }) });
+  p.write('a.js', `// one\n${src('a', 5)}${src('b', 5)}`);
+  await r.handleWalkthrough({ action: 'explore', question: 'what does this line do?' });
+  assert.deepEqual(sent(), [6, 6, twin]);
+
+  // A deleted file leaves only the words that were picked.
+  fs.rmSync(path.join(p.root, 'a.js'));
+  await r.handleWalkthrough({ action: 'explore', question: 'what did it do?' });
+  assert.deepEqual(sent(), [6, 6, twin]);
+});
+
+test('an edit leaves the card of a finished story, and a finished answer that only read that file, where they are', async t => {
+  const { r, tab, root, change } = await told();
+  r.wt.target = picked({ root }, 'x');
+  assert.equal(r.envChanged({ kind: 'buffer', root, rel: 'a.js', version: 2 }), false);
+  assert.deepEqual([r.wt.status, r.wt.view.story], ['ready', true]);
+  r.wt.target = null;
+  assert.equal(tab.disposed, false);
+
+  // The walkthrough stops in a.js, but a.js and nothing else is what an edit there can spoil.
+  h.reply = ANSWER;
+  await r.handleWalkthrough({ action: 'explore', question: 'explain b', cid: change('b.js').cid });
+  const { status, view } = r.wt;
+  assert.equal(r.envChanged({ kind: 'buffer', root, rel: 'b.js', version: 3 }), false);
+  assert.deepEqual([r.wt.status, r.wt.view], [status, view]);
+});
+
+test('a question typed under an answer is still asked once its change is accepted, in both scopes', async t => {
+  const { findFiles } = vs.workspace;
+  t.after(() => { vs.workspace.findFiles = findFiles; });
+  for (const scope of [undefined, 'project']) {
+    const p = await project(), { r } = p, { cid } = p.change('a.js');
+    vs.workspace.findFiles = async () => [uri(path.join(p.root, 'a.js'))];
+    await r.handleWalkthrough({ action: 'explore', cid, question: 'How many attempts?' });
+    r.wt.status = 'ready'; r.wt.view = { ...r.wt.view, cid, question: 'How many attempts?', sections: ANSWER.sections }; // as the tour leaves it
+    await r.file('accept', p.change('a.js').uri);
+    h.packets = [];
+    await r.handleWalkthrough({ action: 'explore', cid, question: 'Where is attempt used?', ...(scope ? { scope } : {}) });
+    assert.notEqual(r.wt.view.title, 'Change updated', scope);
+    const sent = JSON.parse(h.packets[0]);
+    assert.deepEqual([sent.question, sent.previous.question], ['Where is attempt used?', 'How many attempts?']);
+  }
+});
+
+test('the change a question is about stays on the view while it is looked for, written and cancelled', async () => {
+  const p = await project(), { r } = p, { cid } = p.change('a.js');
+  let answer;
+  h.reply = () => new Promise(res => { answer = res; });
+  const asking = r.handleWalkthrough({ action: 'explore', question: 'explain a', cid });
+  await until(() => answer);
+  assert.equal(r.wt.view.cid, cid);
+  await r.handleWalkthrough({ action: 'cancel' });
+  answer(ANSWER); await asking;
+  assert.deepEqual([r.wt.view.title, r.wt.view.cid], ['Cancelled', cid]);
+});
+
+test('2.6: returning from Ask keeps a guided review scoped to chosen files', async () => {
+  const p = await project(), { r } = p;
+  assert.ok(r.changes.length >= 2);
+  const chosen = r.changes[0];
+  r.guide = { active: true, order: [chosen.cid], cid: chosen.cid, view: null, done: false, returnStack: [], only: new Set([chosen.fileId]) };
+  await r.returnToExplore();
+  await r.resumeReview();
+  assert.deepEqual(r.guide.order, [chosen.cid]);
+  assert.deepEqual([...r.guide.only], [chosen.fileId]);
+});
+
+test('2.3 & 2.4: searching shows Looking for the code, cancel works during search and answers, retry re-asks and handles gone cid', async t => {
+  const p = await project(), { r } = p;
+  const origFind = vs.workspace.findFiles;
+  t.after(() => { vs.workspace.findFiles = origFind; });
+
+  // 2.4 + 2.3: Show an earlier answer, then start a search that pauses inside findFiles -> old answer is replaced at once by "Looking for the code", and cancel works while searchId is active (genAbort null).
+  r.wt.status = 'ready';
+  r.wt.view = { title: 'Old answer', question: 'old?', sections: ANSWER.sections };
+  let finishFind;
+  vs.workspace.findFiles = () => new Promise(res => { finishFind = res; });
+  const searching = r.handleWalkthrough({ action: 'explore', question: 'how does retry work?' });
+  await until(() => finishFind);
+  assert.equal(r.genAbort, null);
+  assert.equal(r.wt.status, 'waiting');
+  assert.equal(r.wt.view.explanation, 'Looking for the code');
+  await r.handleWalkthrough({ action: 'cancel' });
+  finishFind([]);
+  await searching;
+  assert.equal(r.wt.view.title, 'Cancelled');
+  assert.equal(r.wt.view.question, 'how does retry work?');
+  assert.equal(r.wt.view.canRetry, true);
+  vs.workspace.findFiles = origFind;
+
+  // 2.3: Cancelling a story shows "Cancelled" with question and Ask again (no scope preview), and retry re-asks it.
+  let resolveStory;
+  h.reply = packet => packet.instructions === writer(false) ? new Promise(res => { resolveStory = res; }) : `<p>page ${packet.page}</p>`;
+  const storyAsk = askStory(p);
+  await until(() => resolveStory);
+  await r.handleWalkthrough({ action: 'cancel' });
+  resolveStory(STORY);
+  await storyAsk;
+  assert.equal(r.wt.view.title, 'Cancelled');
+  assert.equal(r.wt.view.question, 'why five?');
+  assert.equal(r.wt.view.scopePreview, undefined);
+  assert.equal(r.wt.view.canRetry, true);
+
+  // Retry succeeds with original cid + format.
+  h.reply = storyReply;
+  await r.handleWalkthrough({ action: 'retry' });
+  assert.equal(r.wt.status, 'ready');
+  assert.equal(r.wt.view.story, true);
+  r.closeStory();
+
+  // Cancelling a change tour keeps scopePreview alongside Cancelled + canRetry.
+  let resolveTour;
+  h.reply = () => new Promise(res => { resolveTour = res; });
+  const tourAsk = r.handleWalkthrough({ action: 'explore', cid: p.change('a.js').cid, question: 'explain a?' });
+  await until(() => resolveTour);
+  await r.handleWalkthrough({ action: 'cancel' });
+  resolveTour(ANSWER);
+  await tourAsk;
+  assert.equal(r.wt.view.title, 'Cancelled');
+  assert.ok(r.wt.view.scopePreview, 'single-packet cancel keeps scopePreview');
+  assert.equal(r.wt.view.canRetry, true);
+
+  // Retry after the change is gone shows "Change updated" instead of doing nothing.
+  await r.file('accept', p.change('a.js').uri);
+  await r.handleWalkthrough({ action: 'retry' });
+  assert.equal(r.wt.status, 'stale');
+  assert.equal(r.wt.view.title, 'Change updated');
+});
+
+test('2.7: follow-up questions carry previous for tours, stories and whole-project, search with previous words when needed, and clear on new target or session end', async t => {
+  const p = await project(), { r } = p;
+  const origFind = vs.workspace.findFiles;
+  t.after(() => { vs.workspace.findFiles = origFind; });
+  const cidA = p.change('a.js').cid, cidB = p.change('b.js').cid;
+
+  // 1. Tour follow-up on same change carries previous; different change drops it.
+  h.reply = { ...ANSWER, sections: [{ title: 'Retries', text: 'Stops after five tries with token sk-1234567890abcdefghijklmnop.' }, { title: 'Effect', text: 'Returns false.' }] };
+  await r.handleWalkthrough({ action: 'explore', cid: cidA, question: 'What happens after five tries?' });
+  h.packets = [];
+  await r.handleWalkthrough({ action: 'explore', cid: cidA, question: 'And before that?' });
+  const followTour = JSON.parse(h.packets[0]);
+  assert.equal(followTour.previous.question, 'What happens after five tries?');
+  assert.match(followTour.previous.answer, /Stops after five tries/);
+  assert.equal(followTour.previous.answer.includes('sk-1234567890'), false);
+  assert.match(followTour.instructions, /previous/i);
+
+  // Follow-up as a story on the same change also receives previous, and a follow-up after the story carries the story's text.
+  h.packets = [];
+  h.reply = packet => packet.instructions.startsWith(writer(false)) ? STORY : `<p>page ${packet.page}</p>`;
+  await r.handleWalkthrough({ action: 'explore', cid: cidA, question: 'Draw that as a story', format: 'story' });
+  const storyPkt = JSON.parse(h.packets[0]);
+  assert.equal(storyPkt.previous.question, 'And before that?');
+  assert.match(storyPkt.instructions, /previous/i);
+  h.packets = [];
+  h.reply = ANSWER;
+  await r.handleWalkthrough({ action: 'explore', cid: cidA, question: 'What did the story mean by retries?' });
+  const afterStory = JSON.parse(h.packets[0]);
+  assert.equal(afterStory.previous.question, 'Draw that as a story');
+  assert.match(afterStory.previous.answer, /A request fails/);
+
+  // Different target (cidB) must NOT include previous.
+  h.packets = [];
+  h.reply = ANSWER;
+  await r.handleWalkthrough({ action: 'explore', cid: cidB, question: 'What does b do?' });
+  assert.equal('previous' in JSON.parse(h.packets[0]), false);
+
+  // Ending the session clears previous even for the same target.
+  await r.handleWalkthrough({ action: 'end' });
+  h.packets = [];
+  await r.handleWalkthrough({ action: 'explore', cid: cidB, question: 'Ask again after end' });
+  assert.equal('previous' in JSON.parse(h.packets[0]), false);
+
+  // Feature follow-up ("why is that?") searches again with previous question words when initial search finds nothing.
+  await r.handleWalkthrough({ action: 'end' });
+  vs.workspace.findFiles = async () => [p.change('a.js').uri];
+  h.packets = [];
+  await r.handleWalkthrough({ action: 'explore', question: 'how does attempt work?' });
+  assert.equal(h.packets.length, 1);
+  h.packets = [];
+  await r.handleWalkthrough({ action: 'explore', question: 'why is that?' });
+  assert.equal(h.packets.length, 1);
+  const featFollow = JSON.parse(h.packets[0]);
+  assert.equal(featFollow.previous.question, 'how does attempt work?');
+  assert.ok(featFollow.evidence.length > 0, 'fallback search with previous question words found code');
+
+  // Whole-project follow-up receives previous in round 1 (pick) and round 2 (answer).
+  await r.handleWalkthrough({ action: 'end' });
+  h.packets = [];
+  let round = 0;
+  h.reply = () => (++round % 2 === 1 ? { read: [{ file: 'a.js' }] } : ANSWER);
+  await r.handleWalkthrough({ action: 'explore', scope: 'project', question: 'how does attempt work?' });
+  h.packets = [];
+  await r.handleWalkthrough({ action: 'explore', scope: 'project', question: 'why is that?' });
+  assert.equal(h.packets.length, 2);
+  for (const raw of h.packets) {
+    const pkt = JSON.parse(raw);
+    assert.equal(pkt.previous.question, 'how does attempt work?');
+    assert.match(pkt.instructions, /previous/i);
+  }
+});
+
+test('2.9d: clicking different project map nodes focuses each clicked node instead of reopening the same default view', async () => {
+  const p = await project(), { r } = p;
+  let shows = 0;
+  const views = {
+    'a.js': { focusId: 'a.js', totalNodes: 2, hasCycle: false, nodes: [{ id: 'a.js', label: 'a.js' }, { id: 'b.js', label: 'b.js' }], edges: [{ from: 'a.js', to: 'b.js', label: 'imports' }] },
+    'b.js': { focusId: 'b.js', totalNodes: 2, hasCycle: false, nodes: [{ id: 'b.js', label: 'b.js' }, { id: 'c.js', label: 'c.js' }], edges: [{ from: 'b.js', to: 'c.js', label: 'imports' }] },
+  };
+  let loaded = false;
+  r.runtime = {
+    endTour() {},
+    map: {
+      async show() { shows++; loaded = true; },
+      scopedView(id) { return loaded ? (views[id] || views['a.js']) : null; },
+    },
+  };
+  await r.handleWalkthrough({ action: 'mapFocus' });
+  assert.equal(r.wt.view.currentStopId, 'a.js');
+  assert.equal(shows, 1);
+  await r.handleWalkthrough({ action: 'mapFocus', nodeId: 'b.js' });
+  assert.equal(r.wt.view.currentStopId, 'b.js');
+  assert.deepEqual(r.wt.view.blocks[0].nodes.map(n => n.id), ['b.js', 'c.js']);
+  assert.equal(shows, 1, 'focusing a node on an already-built map does not rebuild from scratch');
+});
+
+test('3.1: search, selection, and story context redact whole files before slicing while keeping real lines in the ledger', async t => {
+  const pemLines = [
+    'const KEY = `',
+    '-----BEGIN PRIVATE KEY-----',
+    ...Array.from({ length: 16 }, (_, i) => `MIIEvQIBADANBgkqhkiG9w0BAQEFAASC${i}`),
+    '-----END PRIVATE KEY-----`;',
+    'const afterKey = process.env.API_KEY;',
+    'const keep = tokens[i + 1];',
+    'function useSecret(x) { return x + 1; }',
+  ];
+  const pemText = pemLines.join('\n') + '\n';
+  const before = pemText;
+  const after = pemText.replace('return x + 1;', 'return x + 2;');
+  const p = await project({ 'keyed.js': [before, after] }), { r } = p;
+  const origOpen = vs.workspace.openTextDocument, origFind = vs.workspace.findFiles;
+  t.after(() => { vs.workspace.openTextDocument = origOpen; vs.workspace.findFiles = origFind; });
+  vs.workspace.openTextDocument = async u => {
+    const text = fs.readFileSync(u.fsPath, 'utf8'), lines = text.split('\n');
+    return { uri: u, version: 1, isDirty: false, lineCount: lines.length, getText: () => text, lineAt: i => ({ text: lines[i] || '' }) };
+  };
+
+  // 1. Selection from the middle of the private key (lines 5..10, partial columns).
+  r.enterExplore({
+    fresh: true,
+    target: {
+      kind: 'selection', targetId: 'sel-pem', root: p.root, rel: 'keyed.js', side: 'new',
+      label: 'keyed.js:6-10', startLine: 6, endLine: 10,
+      start: { line: 5, character: 4 }, end: { line: 9, character: 12 },
+      selectedText: pemLines.slice(5, 10).map((l, i, a) => i === 0 ? l.slice(4) : i === a.length - 1 ? l.slice(0, 12) : l).join('\n'),
+    },
+  });
+  h.packets = [];
+  await r.handleWalkthrough({ action: 'explore', question: 'what is selected?' });
+  const selPkt = JSON.parse(h.packets[0]);
+  assert.equal(JSON.stringify(selPkt).includes('MIIEv'), false);
+  assert.equal(selPkt.evidence[0].text.split('\n').length, 5);
+  assert.match(r.draftRequest.ledger.all()[0].text, /MIIEv/);
+
+  // 2. Partial-line selection after a secret on the same line sends only the selected code, unaltered.
+  const sameLine = 'const tok = "github_pat_' + '11ABCDEFG0abcdefghij_KLMNOPqrstuvwx1234567890abcdefghijklmnop"; const API_KEY = process.env.API_KEY;\n';
+  p.write('inline.js', sameLine);
+  const col = sameLine.indexOf('const API_KEY');
+  r.enterExplore({
+    fresh: true,
+    target: {
+      kind: 'selection', targetId: 'sel-inline', root: p.root, rel: 'inline.js', side: 'new',
+      label: 'inline.js:1', startLine: 1, endLine: 1,
+      start: { line: 0, character: col }, end: { line: 0, character: sameLine.length - 1 },
+      selectedText: 'const API_KEY = process.env.API_KEY;',
+    },
+  });
+  h.packets = [];
+  await r.handleWalkthrough({ action: 'explore', question: 'what is this?' });
+  const inlinePkt = JSON.parse(h.packets[0]);
+  assert.equal(inlinePkt.evidence[0].text, 'const API_KEY = process.env.API_KEY;');
+
+  // 3. "This code" search around a function near a private key never leaks PEM middle lines.
+  await r.handleWalkthrough({ action: 'end' });
+  vs.workspace.findFiles = async () => [uri(path.join(p.root, 'keyed.js'))];
+  h.packets = [];
+  await r.handleWalkthrough({ action: 'explore', question: 'how does useSecret work?' });
+  const searchPkt = JSON.parse(h.packets[0]);
+  assert.equal(JSON.stringify(searchPkt).includes('MIIEv'), false);
+  assert.match(searchPkt.evidence[0].text, /function useSecret/);
+
+  // 4. Story context around a change near a private key never leaks PEM middle lines to writer or artist.
+  await r.handleWalkthrough({ action: 'end' });
+  h.packets = [];
+  h.reply = packet => packet.instructions.startsWith(writer(false)) ? STORY : `<p>page ${packet.page}</p>`;
+  await r.handleWalkthrough({ action: 'explore', cid: p.change('keyed.js').cid, question: 'explain useSecret', format: 'story' });
+  assert.equal(JSON.stringify(h.packets).includes('MIIEv'), false);
+});
+
+test('3.2: story context around a large change stays inside MAX_EVIDENCE_LINES and MAX_EVIDENCE_BYTES, nearest to the change first', async () => {
+  const { MAX_EVIDENCE_LINES, MAX_EVIDENCE_BYTES } = require('../src/walkthrough/agent');
+  // Case 1: 3000-line new file (already at 400-line limit) -> no unbounded context appended.
+  const bigLines = Array.from({ length: 3000 }, (_, i) => `const value${i} = compute(${i}); // generated line`);
+  const p1 = await project({ 'big.js': ['', bigLines.join('\n') + '\n'] });
+  h.packets = [];
+  h.reply = packet => packet.instructions.startsWith(writer(false)) ? STORY : `<p>page ${packet.page}</p>`;
+  await p1.r.handleWalkthrough({ action: 'explore', cid: p1.change('big.js').cid, question: 'explain big', format: 'story' });
+  const pkt1 = JSON.parse(h.packets[0]);
+  const totalLines1 = pkt1.evidence.reduce((n, e) => n + e.text.split('\n').length, 0);
+  assert.ok(totalLines1 <= MAX_EVIDENCE_LINES, `expected <= ${MAX_EVIDENCE_LINES} lines, got ${totalLines1}`);
+  assert.ok(Buffer.byteLength(JSON.stringify(pkt1.evidence), 'utf8') <= MAX_EVIDENCE_BYTES);
+  assert.equal(pkt1.evidence.length, 1, 'no extra story context added when already full');
+
+  // Case 2: 140-line change inside a 500-line file (old+new = 280 lines -> 120 lines room) -> context trimmed nearest to the change.
+  const baseLines = Array.from({ length: 500 }, (_, i) => `const line${i + 1} = ${i + 1};`);
+  const nextLines = [...baseLines];
+  for (let i = 200; i < 340; i++) nextLines[i] = `const line${i + 1} = ${i + 1000};`;
+  const p2 = await project({ 'mid.js': [baseLines.join('\n') + '\n', nextLines.join('\n') + '\n'] });
+  h.packets = [];
+  h.reply = packet => packet.instructions.startsWith(writer(false)) ? STORY : `<p>page ${packet.page}</p>`;
+  await p2.r.handleWalkthrough({ action: 'explore', cid: p2.change('mid.js').cid, question: 'explain mid', format: 'story' });
+  const pkt2 = JSON.parse(h.packets[0]);
+  const totalLines2 = pkt2.evidence.reduce((n, e) => n + e.text.split('\n').length, 0);
+  assert.ok(totalLines2 <= MAX_EVIDENCE_LINES, `expected <= ${MAX_EVIDENCE_LINES} lines, got ${totalLines2}`);
+  assert.ok(Buffer.byteLength(JSON.stringify(pkt2.evidence), 'utf8') <= MAX_EVIDENCE_BYTES);
+  assert.equal(pkt2.evidence.length, 3, 'trimmed story context still fits');
+  const ctx = pkt2.evidence[2];
+  assert.ok(ctx.startLine >= 141 && ctx.endLine <= 400 && ctx.endLine - ctx.startLine + 1 <= 120);
+});
+
+test('3.7: editorCursor excludes the trailing line when a non-empty selection ends at column 0 on either modified or original side', async t => {
+  const p = await project({ 'f.js': ['a\nb\nc\nd\n', 'A\nb\nC\nd\n'] }), { r } = p;
+  const origActive = vs.window.activeTextEditor;
+  t.after(() => { vs.window.activeTextEditor = origActive; });
+
+  const fileUri = uri(path.join(p.root, 'f.js'));
+  const modDoc = { uri: fileUri, getText: () => 'A\nb\nC\nd\n', isDirty: false };
+
+  // Modified side: non-empty selection (0,0)-(2,0) covers only lines 0..1, not line 2.
+  vs.window.activeTextEditor = { document: modDoc, selection: new Selection(0, 0, 2, 0) };
+  assert.deepEqual(r.editorCursor(fileUri, modDoc), { hasFocus: true, side: 'modified', ed: vs.window.activeTextEditor, line: 2, start: 0, end: 1, isEmpty: false });
+
+  // Non-zero end column includes line 2.
+  vs.window.activeTextEditor = { document: modDoc, selection: new Selection(0, 0, 2, 1) };
+  assert.equal(r.editorCursor(fileUri, modDoc).end, 2);
+
+  // Empty selection at (2,0) stays on line 2.
+  vs.window.activeTextEditor = { document: modDoc, selection: new Selection(2, 0, 2, 0) };
+  assert.deepEqual([r.editorCursor(fileUri, modDoc).start, r.editorCursor(fileUri, modDoc).end], [2, 2]);
+
+  // Original side (agent-review:): non-empty selection (0,0)-(2,0) also covers only lines 0..1.
+  const origDoc = { uri: r.baseUri(fileUri), getText: () => 'a\nb\nc\nd\n', isDirty: false };
+  vs.window.activeTextEditor = { document: origDoc, selection: new Selection(0, 0, 2, 0) };
+  assert.deepEqual(r.editorCursor(fileUri, modDoc), { hasFocus: true, side: 'original', ed: vs.window.activeTextEditor, line: 2, start: 0, end: 1, isEmpty: false });
 });

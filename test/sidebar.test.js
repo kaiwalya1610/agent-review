@@ -42,7 +42,7 @@ const card = o => ({
   checks: [{ key: 'k1', text: 'Confirm rounding in <b>tax</b>', checked: false }, { key: 'k2', text: 'Check refunds', checked: true }],
   risks: [{ key: 'r1', level: 'critical', label: 'eval', trigger: '<script>eval(x)</script>', line: 3, why: 'Runs arbitrary code', verify: 'Check the input source', checked: false, count: 2 }],
   state: { seen: true, deferred: false, updated: true }, position: { index: 2, total: 14 }, canBack: true, ...o });
-const guided = o => state({ guide: { active: true, index: 2, total: 14, cid: 'c1', done: false }, card: card(), ...o });
+const guided = o => state({ guide: { active: true, index: 2, total: 14, cid: 'c1', done: '' }, card: card(), ...o });
 const sentTypes = p => p.sent.map(m => m.type);
 
 test('draws header, progress, file names as text, and flags', () => {
@@ -125,7 +125,7 @@ test('guided position is announced in the live region and the card replaces noth
   const p = page(); p.draw(guided()); assert.equal(p.live.textContent, 'Change 3 of 14: pay.js calcDiscount()');
   p.draw(guided({ card: null, guide: { active: true, index: 14, total: 14, cid: null, done: true } }));
   assert.match(p.root.textContent, /Guided review finished — deferred and unresolved items are listed below/); assert.ok(p.find('guidedExit')); assert.equal(p.live.textContent, 'Guided review finished'); assert.match(p.find('guidedStart').textContent, /Start guided review/); // a finished walk begins again
-  p.draw(state({ guide: { active: true, index: 0, total: 3, cid: null, done: false } })); assert.match(p.find('guidedStart').textContent, /Resume guided review/);
+  p.draw(state({ guide: { active: true, index: 0, total: 3, cid: null, done: '' } })); assert.match(p.find('guidedStart').textContent, /Resume guided review/);
 });
 test('related click sends openRelated with from, and canBack gates back', () => {
   const p = page(); p.draw(guided()); p.click('openRelated', 'c9'); assert.deepEqual(p.sent.at(-1), { type: 'openRelated', cid: 'c9', from: 'c1' }); assert.ok(p.find('back'));
@@ -207,7 +207,7 @@ test('after a card action focus lands on the new card\'s Accept; other focus sta
   const p = page(); p.draw(guided());
   for (const t of ['changeReject', 'changeNote', 'changeDefer', 'changeAccept']) {
     p.find(t, 'c1').focus();
-    p.draw(guided({ card: card({ cid: 'c2' }), guide: { active: true, index: 3, total: 14, cid: 'c2', done: false } }));
+    p.draw(guided({ card: card({ cid: 'c2' }), guide: { active: true, index: 3, total: 14, cid: 'c2', done: '' } }));
     assert.equal(p.doc.activeElement.dataset.key, 'changeAccept|c2', t);
     p.draw(guided());
   }
@@ -460,7 +460,7 @@ test('empty Inbox opens Explore, preserves typed text across review refresh and 
 test('a question typed in Ask is still there after a visit to any other pane, and gone once the walkthrough ends', () => {
   const p = page();
   p.draw(state({ groups: [] }));
-  const host = (revision, mode, presentation) => p.draw({ kind: 'walkthrough', sessionId: 's1', revision, mode, status: 'local', view: null, presentation });
+  const host = (revision, mode, presentation, extra) => p.draw({ kind: 'walkthrough', sessionId: 's1', revision, mode, status: 'local', view: null, presentation, ...extra });
   p.clickKey('local|tabExplore'); host(1, 'explore', null);
   p.type(p.byKey('wt|ask'), 'how does load work');
   const saved = { sessionId: 's1', draftSeq: 1, questionDraft: 'how does load work', numericDraft: '' };
@@ -470,7 +470,7 @@ test('a question typed in Ask is still there after a visit to any other pane, an
     p.clickKey('local|tabExplore'); host(++revision, 'explore', saved);
     assert.equal(p.byKey('wt|ask').value, 'how does load work', tab);
   }
-  host(++revision, 'inbox', null);
+  host(++revision, 'inbox', null, { ended: true });
   p.clickKey('local|tabExplore');
   assert.equal(p.byKey('wt|ask').value, '');
   // A suggestion that was pressed is never saved as typed text, but its walkthrough is still there.
@@ -1048,14 +1048,15 @@ test('the scope control keeps keyboard focus on itself when the pane is redrawn'
   assert.notEqual(p.doc.activeElement, project);
 });
 
-test('every question, follow-up and idea in the Ask pane carries the scope; the old scope sends exactly what it sent before', () => {
+test('every question, follow-up and idea in the Ask pane carries the scope, and a typed question stays with the change on show', () => {
   const p = page(); p.draw(state({ groups: [] }));
   wtDraw(p, { view: { title: 'How?', followUps: ['What next?'], cid: 'c1' } });
   p.byKey('wt|format|tour').onclick();
   const ask = p.byKey('wt|ask'); p.type(ask, 'how does login work?');
   p.byKey('wt|go').onclick();
   const plain = p.sent.at(-1);
-  assert.deepEqual(JSON.parse(JSON.stringify(plain)), { type: 'walkthrough', action: 'explore', sessionId: 's', revision: 1, question: 'how does login work?' });
+  assert.deepEqual(JSON.parse(JSON.stringify(plain)), { type: 'walkthrough', action: 'explore', sessionId: 's', revision: 1, question: 'how does login work?', cid: 'c1' });
+  assert.equal(p.byKey('wt|ask').placeholder, 'Ask about this change');
   p.byKey('wt|next|What next?').onclick();
   assert.ok(!('scope' in p.sent.at(-1)));
   p.byKey('wt|scope|project').onclick();
@@ -1069,6 +1070,12 @@ test('every question, follow-up and idea in the Ask pane carries the scope; the 
   assert.equal(p.sent.at(-1).scope, 'project');
   // the page is a boundary: it only ever names the one scope
   assert.ok(p.sent.every(m => m.scope === undefined || m.scope === 'project'));
+
+  // With no change on show, a typed question searches the code as it always did.
+  const q = page(); q.draw(state({ groups: [] })); wtDraw(q, { view: { title: 'How?' } });
+  assert.equal(q.byKey('wt|ask').placeholder, 'Ask about a feature or symbol');
+  q.type(q.byKey('wt|ask'), 'how does login work?'); q.byKey('wt|go').onclick();
+  assert.equal(q.sent.at(-1).cid, undefined);
 });
 
 test('while it works the page shows each step and cancel stops it; the answer lists the files read behind a collapsed heading', () => {
@@ -1210,4 +1217,139 @@ test('saved stories and pinned code are listed, and open or delete by id', () =>
     assert.equal(m.action, action);
     for (const k in extra) assert.equal(m[k], extra[k]);
   }
+});
+
+test('2.3: stale, cancelled and error cards in Ask show Ask again and post retry', () => {
+  const p = page(); p.draw(state({ groups: [] }));
+  // Stale banner: Ask again posts retry instead of explore with empty draft.
+  wtDraw(p, { status: 'stale', staleReason: 'Code changed. Refresh explanation', view: null });
+  assert.equal(p.byKey('wt|refresh').textContent, 'Ask again');
+  p.byKey('wt|refresh').onclick();
+  assert.equal(p.sent.at(-1).action, 'retry');
+
+  // Cancelled card: shows title, question, and Ask again.
+  wtDraw(p, { revision: 2, status: 'local', staleReason: null, view: { title: 'Cancelled', question: 'why five?', explanation: 'why five?', canRetry: true } });
+  assert.match(p.root.textContent, /Cancelled/);
+  assert.match(p.root.textContent, /why five\?/);
+  assert.equal(p.byKey('wt|retry').textContent, 'Ask again');
+  p.byKey('wt|retry').onclick();
+  assert.equal(p.sent.at(-1).action, 'retry');
+
+  // Error card also shows Ask again.
+  wtDraw(p, { revision: 3, status: 'error', view: { title: 'Explanation failed', explanation: 'HTTP 500' } });
+  assert.equal(p.byKey('wt|retry').textContent, 'Ask again');
+  p.byKey('wt|retry').onclick();
+  assert.equal(p.sent.at(-1).action, 'retry');
+});
+
+test('2.2: Escape outside input in Ask switches to Inbox like 1 without ending the session', () => {
+  const p = page(); p.draw(state({ groups: [] }));
+  wtDraw(p, { status: 'waiting', view: { title: 'q', explanation: 'Tracing' } });
+  p.type(p.byKey('wt|ask'), 'keep this draft');
+  p.press(p.byKey('wt|format|tour'), 'Escape');
+  assert.equal(p.byKey('local|tabInbox').attrs['aria-selected'], 'true');
+  assert.equal(p.sent.at(-1).action, 'setMode');
+  assert.equal(p.sent.at(-1).mode, 'inbox');
+  // Returning to Ask keeps the draft.
+  p.clickKey('local|tabExplore');
+  assert.equal(p.byKey('wt|ask').value, 'keep this draft');
+  // Escape inside Ask input still clears the draft without leaving Ask.
+  p.press(p.byKey('wt|ask'), 'Escape');
+  assert.equal(p.byKey('local|tabExplore').attrs['aria-selected'], 'true');
+  assert.equal(p.byKey('wt|ask').value, '');
+});
+
+test('2.5: Ask scope row wraps in narrow panes while keeping each choice whole', () => {
+  const p = page(); p.draw(state({ groups: [] })); wtDraw(p);
+  const scope = p.root.all().find(n => n.className === 'ex-scope');
+  assert.ok(scope && scope.kids[0]?.className === 'row');
+  assert.equal(scope.kids[0].kids.filter(n => n.className === 'seg').length, 2);
+  assert.match(CSS, /\.ex-scope>\.row\{[^}]*flex-wrap:wrap/);
+  assert.match(CSS, /\.ex-scope \.seg\{[^}]*flex:none/);
+});
+
+test('2.8: Ask draft survives a tab round trip even without saved presentation, and clears only on ended', () => {
+  const { WalkthroughSession } = require('../src/walkthrough/session');
+  const p = page(); p.draw(state({ groups: [] }));
+  const s = new WalkthroughSession();
+  s.onReady({ viewInstanceId: 'v1' });
+  p.draw({ kind: 'openPane', pane: 'explore' });
+  s.setMode('explore'); p.draw(s.project());
+  p.type(p.byKey('wt|ask'), 'does this retry?');
+  s.start({ mode: 'explore' }); p.draw(s.project());
+  assert.equal(p.byKey('wt|ask').value, 'does this retry?');
+  s.setMode('inbox'); p.draw(s.project());
+  s.setMode('explore'); p.draw(s.project());
+  assert.equal(p.byKey('wt|ask').value, 'does this retry?');
+  s.end(); p.draw(s.project());
+  p.draw({ kind: 'openPane', pane: 'explore' });
+  assert.equal(p.byKey('wt|ask').value, '');
+});
+
+test('2.9a: Ask redraw keeps focus on the same button, moves to its row replacement when gone, else card main button', () => {
+  const p = page(); p.draw(state({ groups: [] }));
+  // Same button kept across stop redraw (stop 0 -> stop 1).
+  wtDraw(p, { revision: 1, view: { title: 'A', location: 'a.js:1', stopIndex: 0, stopTotal: 3, explanation: 'x' } });
+  p.byKey('wt|nextStop').focus();
+  wtDraw(p, { revision: 2, view: { title: 'A', location: 'a.js:2', stopIndex: 1, stopTotal: 3, explanation: 'y' } });
+  assert.ok(p.connected(p.doc.activeElement));
+  assert.equal(p.doc.activeElement.dataset.key, 'wt|nextStop');
+
+  // Focused button disappears on last stop -> moves to the button that took its place in that row (Finish).
+  wtDraw(p, { revision: 3, view: { title: 'A', location: 'a.js:3', stopIndex: 2, stopTotal: 3, explanation: 'z' } });
+  assert.ok(p.connected(p.doc.activeElement));
+  assert.equal(p.doc.activeElement.dataset.key, 'wt|finish');
+
+  // Previous stop focused on stop 1 -> disappears on stop 0 -> moves to Next stop in that row.
+  wtDraw(p, { revision: 4, view: { title: 'A', location: 'a.js:2', stopIndex: 1, stopTotal: 3, explanation: 'y' } });
+  p.byKey('wt|prevStop').focus();
+  wtDraw(p, { revision: 5, view: { title: 'A', location: 'a.js:1', stopIndex: 0, stopTotal: 3, explanation: 'x' } });
+  assert.ok(p.connected(p.doc.activeElement));
+  assert.equal(p.doc.activeElement.dataset.key, 'wt|nextStop');
+
+  // Focused button and its row disappear (Cancel -> Cancelled card) -> moves to the card's main button (Ask again).
+  wtDraw(p, { revision: 6, status: 'waiting', view: { title: 'q', question: 'q', explanation: 'Tracing' } });
+  p.byKey('wt|cancel').focus();
+  wtDraw(p, { revision: 7, status: 'local', view: { title: 'Cancelled', question: 'q', explanation: 'q', canRetry: true } });
+  assert.ok(p.connected(p.doc.activeElement));
+  assert.equal(p.doc.activeElement.dataset.key, 'wt|retry');
+});
+
+test('2.9b: Find symbol with an empty box posts nothing, focuses the input, and shows a hint until typed', () => {
+  const p = page(); p.draw(state({ groups: [] })); wtDraw(p);
+  const asks = () => p.sent.filter(m => m.action === 'explore');
+  const before = p.sent.length;
+  p.clickKey('wt|symbol');
+  assert.equal(p.sent.length, before);
+  assert.equal(p.doc.activeElement, p.byKey('wt|ask'));
+  assert.match(p.root.textContent, /Name a function or class/);
+  p.type(p.byKey('wt|ask'), 'retry');
+  assert.ok(!p.root.textContent.includes('Name a function or class'));
+  p.clickKey('wt|symbol');
+  assert.equal(asks().length, 1);
+  assert.equal(asks()[0].mode, 'symbol');
+  assert.equal(asks()[0].question, 'retry');
+});
+
+test('2.9c: a second press of Ask while the first is being sent is ignored until it settles or a different question is asked', () => {
+  const p = page(); p.draw(state({ groups: [] })); wtDraw(p);
+  const asks = () => p.sent.filter(m => m.action === 'explore');
+  p.type(p.byKey('wt|ask'), 'why five?');
+  p.clickKey('wt|go');
+  p.clickKey('wt|go');
+  p.press(p.byKey('wt|ask'), 'Enter');
+  assert.equal(asks().length, 1);
+  // Still ignored while waiting.
+  wtDraw(p, { revision: 2, status: 'waiting', view: { title: 'why five?', explanation: 'Looking for the code' } });
+  p.clickKey('wt|go');
+  assert.equal(asks().length, 1);
+  // A different question is allowed to take over.
+  p.type(p.byKey('wt|ask'), 'why six?');
+  p.clickKey('wt|go');
+  assert.equal(asks().length, 2);
+  assert.equal(asks().at(-1).question, 'why six?');
+  // Once settled, asking the same question again works.
+  wtDraw(p, { revision: 3, status: 'ready', view: { title: 'why six?', explanation: 'Done' } });
+  p.clickKey('wt|go');
+  assert.equal(asks().length, 3);
 });

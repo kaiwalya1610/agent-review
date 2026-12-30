@@ -26,6 +26,7 @@ class WalkthroughSession {
 
     this.mode = 'inbox'; // 'inbox' | 'explore' | 'change' | 'tour'
     this.status = 'local';
+    this.ended = false;
     this.depth = 'answer';
     this.questionsEnabled = true;
     this.pinnedItemId = null;
@@ -59,6 +60,7 @@ class WalkthroughSession {
     this.generation++;
     this.mode = mode;
     this.status = ALLOWED_STATUS.has(status) ? status : 'local';
+    this.ended = false;
     this.depth = depth && ALLOWED_DEPTH.has(depth) ? depth : (mode === 'feature' ? 'follow' : mode === 'detached' ? 'try' : 'answer');
     this.target = target;
     this.targetFp = target ? (target.fingerprint || targetFingerprint(target)) : '';
@@ -80,6 +82,7 @@ class WalkthroughSession {
   setMode(mode) {
     if (mode !== 'inbox' && mode !== 'explore' && mode !== 'change' && mode !== 'tour') return this.project();
     this.mode = mode;
+    if (mode !== 'inbox') this.ended = false;
     this.bumpRevision();
     return this.project();
   }
@@ -130,6 +133,7 @@ class WalkthroughSession {
       createdAt: Date.now(),
     };
     this.status = 'waiting';
+    this.ended = false;
     this.bumpRevision();
     return this.pendingRequest;
   }
@@ -317,6 +321,7 @@ class WalkthroughSession {
         view: origin.guide.view || null,
         done: !!origin.guide.done,
         returnStack: Array.isArray(origin.guide.returnStack) ? [...origin.guide.returnStack] : [],
+        only: origin.guide.only ? new Set(origin.guide.only) : null,
       } : null,
       focusCid: origin.focusCid || null,
       filters: origin.filters ? { ...origin.filters } : null,
@@ -345,6 +350,7 @@ class WalkthroughSession {
     this.generation++;
     this.mode = 'inbox';
     this.status = 'local';
+    this.ended = true;
     this.target = null;
     this.targetFp = '';
     this.evidence = [];
@@ -459,6 +465,7 @@ class WalkthroughSession {
       revision: this.revision,
       mode: this.mode,
       status: this.status,
+      ...(this.ended ? { ended: true } : {}),
       staleReason: this.staleReason,
       depth: this.depth,
       questionsEnabled: this.questionsEnabled,

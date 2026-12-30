@@ -325,6 +325,8 @@ table.vtab{margin-top:var(--s2)}table.vtab th,table.vtab td{padding:var(--s1) va
 .ex-ask{display:flex;gap:var(--s2);margin:var(--s3) 0 var(--s2)}
 .ex-ask input{min-height:36px}
 .ex-ask .main{min-height:36px;padding:0 var(--s4)}
+.ex-scope>.row{flex-wrap:wrap}
+.ex-scope .seg{flex:none}
 .sources{gap:0 var(--s4)}
 .sources button{padding:0;color:var(--ink-2)}.sources button:hover:not(:disabled){background:none;color:var(--ink)}
 .ex-status{margin:var(--s3) 0;padding:var(--s2) var(--s3);border-radius:var(--r1);background:var(--raise);font-size:var(--t2);line-height:1.6}

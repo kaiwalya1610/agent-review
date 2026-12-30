@@ -32,7 +32,7 @@ const { describeChange, countLines, validateExampleImport, copyExampleJson } = r
 const { sourceStops, matchesSource } = require('./walkthrough/stops');
 const { askProject, pinFirst, readLines, SKIP_DIRS } = require('./walkthrough/project');
 const { PlaybackController } = require('./walkthrough/playback');
-const { discoverCandidates, redactText, buildWalkthroughRequest, buildScopePreview, generateWalkthrough, validateEndpointUrl, attachReason } = require('./walkthrough/agent');
+const { discoverCandidates, redactText, redactSelection, buildWalkthroughRequest, buildScopePreview, generateWalkthrough, validateEndpointUrl, attachReason, MAX_EVIDENCE_LINES, MAX_EVIDENCE_BYTES, MAX_PROMPT_BYTES } = require('./walkthrough/agent');
 const { WalkthroughSession } = require('./walkthrough/session');
 const voice = require('./walkthrough/voice');
 const { createStory } = require('./story/session');
@@ -477,7 +477,7 @@ class Review {
       for (const r of roots) await this.addRoot(r, {});
       await this.refresh();
     });
-    if (this.wt) this.wt.onEnvironmentChange({ kind: 'reset' });
+    this.envChanged({ kind: 'reset' });
     vscode.window.setStatusBarMessage(`Vetted: review history reset for ${name}`, 4000);
   }
   async syncWorkspaceFolders() {
@@ -512,7 +512,7 @@ class Review {
       this.paneMode = 'inbox';
       this.sidebar.postWalkthrough(this.wt.project());
     }
-    if (this.wt) this.wt.onEnvironmentChange({ kind: 'rootRemoved', root });
+    this.envChanged({ kind: 'rootRemoved', root });
     for (const [r, c] of [...this.folders]) if (c.parent === root) this.removeFolder(r);
   }
   rel(root, p) {
@@ -724,7 +724,7 @@ class Review {
         for (const k of this.checked) if (k.startsWith(`${cid}|`)) this.checked.delete(k);
       }
       const affected = all.find(f => f.hunks.some(h => ids.includes(h.cid)));
-      if (affected && this.wt) this.wt.onEnvironmentChange({ kind: 'twin', root: affected.root, rel: affected.path });
+      if (affected) this.envChanged({ kind: 'twin', root: affected.root, rel: affected.path });
     }
     const worst = (m, r) => (SEVERITY_ORDER[r.level] || 0) > (SEVERITY_ORDER[m] || 0) ? r.level : m;
     all.forEach((f, fileIndex) => f.hunks.forEach(h => {
@@ -1092,25 +1092,14 @@ class Review {
   editorCursor(uri, doc) {
     const ed = vscode.window.activeTextEditor;
     if (!ed || !ed.document || !ed.selection) return { hasFocus: false, side: 'modified', line: 0, start: 0, end: 0, isEmpty: true, ed: null };
-    if (doc && ed.document === doc) {
-      return {
-        hasFocus: true, side: 'modified', ed,
-        line: ed.selection.active.line,
-        start: ed.selection.start.line,
-        end: ed.selection.end.line,
-        isEmpty: ed.selection.isEmpty,
-      };
-    }
-    if (ed.document.uri.scheme === SCHEME && ed.document.uri.fsPath === uri.fsPath && ed.document.uri.query !== 'empty') {
-      return {
-        hasFocus: true, side: 'original', ed,
-        line: ed.selection.active.line,
-        start: ed.selection.start.line,
-        end: ed.selection.end.line,
-        isEmpty: ed.selection.isEmpty,
-      };
-    }
-    return { hasFocus: false, side: 'modified', line: 0, start: 0, end: 0, isEmpty: true, ed: null };
+    const side = doc && ed.document === doc ? 'modified'
+      : ed.document.uri.scheme === SCHEME && ed.document.uri.fsPath === uri.fsPath && ed.document.uri.query !== 'empty' ? 'original'
+      : null;
+    if (!side) return { hasFocus: false, side: 'modified', line: 0, start: 0, end: 0, isEmpty: true, ed: null };
+    const s = ed.selection;
+    // A non-empty selection ending at column 0 stops before that line.
+    const end = !s.isEmpty && s.end.character === 0 && s.end.line > s.start.line ? s.end.line - 1 : s.end.line;
+    return { hasFocus: true, side, ed, line: s.active.line, start: s.start.line, end, isEmpty: s.isEmpty };
   }
   async open(uri, selection, options = {}) {
     const m = this.find(uri);
@@ -1551,7 +1540,7 @@ class Review {
       }
     }
     await this.report({ count, errors });
-    if (this.wt) this.wt.onEnvironmentChange({ kind: 'undo' });
+    this.envChanged({ kind: 'undo' });
   }
   redo(batchId) { return this.replay(() => this.redoBatch(batchId)); }
   // What an undo or redo brings back belongs to the review just done, not to a new one.
@@ -1583,7 +1572,7 @@ class Review {
       }
     }
     await this.report({ count, errors });
-    if (this.wt) this.wt.onEnvironmentChange({ kind: 'redo' });
+    this.envChanged({ kind: 'redo' });
   }
   async defer(uri, on) {
     uri = uri && uri.fsPath ? uri : this.activeUri();
@@ -2086,6 +2075,17 @@ class Review {
       case 'cleanUnused': return this.cleanUnused();
     }
   }
+  // One place for environment changes: abort a tour in flight and post the stale state once. A story, being written or told, outlives an edit.
+  envChanged(change) {
+    if (!this.wt) return false;
+    const story = this.wt.view?.story || (this.genAbort && this.draftRequest?.format === 'story');
+    if (story && !['trustLost', 'rootRemoved', 'denied'].includes(change.kind)) return false;
+    const wasStale = this.wt.status === 'stale';
+    if (!this.wt.onEnvironmentChange(change)) return false;
+    if (this.genAbort) { this.genAbort.abort(); this.genAbort = null; }
+    if (!wasStale) this.sidebar.postWalkthrough(this.wt.project());
+    return true;
+  }
   // ---- Explore & walkthrough session (T2) ----
   saveReviewOrigin(extra = {}) {
     const g = this.guide;
@@ -2107,6 +2107,7 @@ class Review {
       this.genAbort?.abort();
       this.genAbort = null;
       this.draftRequest = null;
+      this.lastAsked = null;
     }
     this.cancelExplanation();
     this.closeReading();
@@ -2138,6 +2139,7 @@ class Review {
       this.genAbort?.abort();
       this.genAbort = null;
       this.draftRequest = null;
+      this.lastAsked = null;
       this.wt.end();
     }
     const origin = this.wt.origin;
@@ -2229,6 +2231,7 @@ class Review {
       text: doc.getText(), start: ed.selection.start, end: ed.selection.end,
       isDirty: !!doc.isDirty,
     });
+    target.sent = redactSelection(doc.getText(), target.start, target.end);
     const proj = this.enterExplore({ fresh: true, mode: 'explore', target });
     const rt = this.ensureRuntime();
     if (rt && typeof rt.startManualSelectionStop === 'function') {
@@ -2650,14 +2653,19 @@ class Review {
   }
   async answerQuestion(draft) {
     const cfg = this.explanationConfig(), question = draft.request.question, told = draft.format === 'story', preview = this.sendablePreview(draft);
-    const view = this.wt.view = { title: question, question, explanation: draft.scope === 'project' ? 'Looking at the file list' : 'Tracing the code…' };
+    const view = this.wt.view = { title: question, question, cid: draft.cid, explanation: draft.scope === 'project' ? 'Looking at the file list' : 'Tracing the code…' };
+    this.wt.evidence = told ? [] : draft.ledger.all().filter(e => e.kind === 'source').map(e => ({ id: e.id, kind: e.kind, root: canonicalRoot(e.root), rel: e.rel, side: e.side || null, digest: e.digest || '', version: e.version ?? null }));
     this.wt.status = 'waiting';
     this.wt.bumpRevision();
     this.sidebar.postWalkthrough(this.wt.project());
     const ac = this.genAbort = new AbortController();
     const result = told ? await this.writeStory(draft, cfg, ac, view) : draft.scope === 'project' ? await this.askProjectScope(draft, cfg, ac, view) : await explain(vscode, this.context, cfg, draft.request, ac.signal, true, { deep: true });
-    if (!result || ac.signal.aborted || (!told && this.wt.view !== view) || this.draftRequest !== draft) return; // a story outlives an edit made while it was written
-    this.genAbort = null;
+    if (this.genAbort === ac) { this.genAbort = null; this.wt.evidence = []; } // once told, only an edit to a stop ends the tour
+    if (!result || ac.signal.aborted || this.draftRequest !== draft) return;
+    if (!told && this.wt.view !== view) { // a story outlives an edit made while it was written
+      if (this.wt.status === 'stale') this.sidebar.postWalkthrough(this.wt.project());
+      return;
+    }
     if (told && result.status === 'ready') return this.tellStory(result);
     if (told) this.storyFailed(result);
     if (draft.cid && !this.byCid.has(draft.cid)) {
@@ -2668,10 +2676,10 @@ class Review {
     } else if (result.status === 'offer') {
       const { label } = result.provider;
       this.wt.status = 'preview';
-      this.wt.view = { title: 'Scope preview', question, offer: result.provider, available: result.available, explanation: `${label} can answer this. Approve once to send ${draft.scope === 'project' ? 'your question, a list of file names and the code it picks' : told ? 'the code and the lines around it' : 'the changed code'}${draft.results.length ? ', and a summary with a few sample rows of your result files' : ''}, with known secrets removed, to ${label} on this machine.`, scopePreview: preview, configured: cfg.configured };
+      this.wt.view = { title: 'Scope preview', question, cid: draft.cid, offer: result.provider, available: result.available, explanation: `${label} can answer this. Approve once to send ${draft.scope === 'project' ? 'your question, a list of file names and the code it picks' : told ? 'the code and the lines around it' : 'the changed code'}${draft.results.length ? ', and a summary with a few sample rows of your result files' : ''}, with known secrets removed, to ${label} on this machine.`, scopePreview: preview, configured: cfg.configured };
     } else {
       this.wt.status = 'preview';
-      this.wt.view = { title: 'Scope preview', question, explanation: result.message, scopePreview: preview, configured: cfg.configured };
+      this.wt.view = { title: 'Scope preview', question, cid: draft.cid, explanation: result.message, canRetry: true, scopePreview: preview, configured: cfg.configured };
     }
     this.wt.bumpRevision();
     this.sidebar.postWalkthrough(this.wt.project());
@@ -2696,7 +2704,7 @@ class Review {
       this.sidebar.postWalkthrough(this.wt.project());
       if (writer) this.storyTab?.send({ type: 'status', text });
     };
-    const ask = ({ request, round, pin, timeoutMs }) => explain(vscode, this.context, pinFirst(cfg, pin), request, ac.signal, true, { deep: true, round, timeoutMs });
+    const ask = ({ request, round, pin, timeoutMs }) => explain(vscode, this.context, pinFirst(cfg, pin), request, ac.signal, true, { deep: true, round: { ...round, repair: true }, timeoutMs });
     return askProject({ draft, sources, ask, current, progress, writer });
   }
   // ---- Stories: the same question, consent and providers as an answer, told in a tab of its own ----
@@ -2887,10 +2895,13 @@ class Review {
       write: (signal, onText) => {
         if (draft.scope === 'project') return this.askProjectScope(draft, cfg, ac, view, { onText, instructions: writer, reply: again => (again ? readScriptOrRequest : readScript), data, mapBytes: STORY_MAP_BYTES, timeoutMs: 300_000, progress: 'Working out how to tell it. This can take a minute.' });
         this.storyTab?.send({ type: 'status', text: 'Working out how to tell it. This can take a minute.' });
-        return explain(vscode, this.context, cfg, draft.request, signal, true, { deep: true, timeoutMs: 300_000, round: { instructions: writer(false), validate: readScript, data, onText } });
+        return explain(vscode, this.context, cfg, draft.request, signal, true, { deep: true, timeoutMs: 300_000, round: { instructions: writer(false), validate: readScript, data, onText, repair: true } });
       },
-      // Only code that was really sent, as it is in the files.
-      material: () => { const sent = new Set(draft.request.evidence.map(e => e.id)); return { results, evidence: draft.ledger.all().filter(e => e.kind === 'source' && sent.has(e.id)) }; },
+      // Only code that was really sent, already redacted from its full file.
+      material: () => {
+        const sent = new Map(draft.request.evidence.map(e => [e.id, e]));
+        return { results, evidence: draft.ledger.all().filter(e => e.kind === 'source' && sent.has(e.id)).map(e => ({ ...e, text: sent.get(e.id).text, endLine: sent.get(e.id).endLine })) };
+      },
     });
     if (res?.status === 'ready') Object.assign(story, { provider: res.providerId, providerId: res.providerId, label: res.provider, reads: res.reads, opened: !!cfg.chain?.length, resultNames: results?.datasets.map(d => d.name), notRead });
     return res;
@@ -2943,7 +2954,8 @@ class Review {
       case 'again': return story?.script && story.show();
       case 'cancel': return this.genAbort && this.handleWalkthrough({ action: 'cancel' });
       case 'cancelAsk': return story?.cancelAsk();
-      case 'broke': return story?.broke(m.scene, text(m.error));
+      case 'broke': return story?.broke(m.scene, text(m.error), m.drawn === true);
+      case 'redraw': return story?.redraw(m.scene);
       case 'code': return story?.script && Array.isArray(m.cards) && this.pinCode(story, m);
       case 'readPin': return this.openPin(story?.pinNow);
       case 'open': {
@@ -2954,7 +2966,7 @@ class Review {
       case 'voice': return conf.update('voice.enabled', m.on === true, vscode.ConfigurationTarget.Global);
       case 'rate': return VOICE_SPEEDS.includes(m.rate) && conf.update('voice.speed', m.rate, vscode.ConfigurationTarget.Global);
       case 'voiceSettings': return this.openAiPane();
-      case 'retry': return this.draftRequest && this.prepareExplore(...this.draftRequest.asked);
+      case 'retry': return this.draftRequest && this.prepareExplore(this.draftRequest.asked[0], { ...this.draftRequest.asked[1], retry: true });
     }
   }
   // Result files the reader attached. They wait in the Ask pane until a story uses them.
@@ -2979,11 +2991,45 @@ class Review {
     const model = this.context.globalState?.get('agentReview.model') || '';
     return { endpoint, model, configured: !!(endpoint && model) };
   }
+  // The selection as the file has it now: the same words if they only moved, else what stands in their place.
+  async selectionNow(target) {
+    if (target.side === 'old') return target;
+    const doc = await vscode.workspace.openTextDocument(Uri.file(path.join(target.root, target.rel))).then(d => d, () => null);
+    if (!doc) return target; // the file is gone: the words that were picked are all there is
+    const text = doc.getText().replace(/\r\n/g, '\n'), words = target.selectedText;
+    const place = at => { const above = text.slice(0, at).split('\n'); return { line: above.length - 1, character: above.at(-1).length }; };
+    const take = (start, end) => {
+      const next = captureSelectionTarget({ root: target.root, rel: target.rel, side: target.side, targetId: target.targetId, version: doc.version || 0, text, start, end, isDirty: !!doc.isDirty });
+      next.sent = redactSelection(text, next.start, next.end);
+      return next;
+    };
+    const same = take(target.start, target.end);
+    if (same.selectedText === words) return same;
+    const from = text.split('\n').slice(0, target.start.line).join('\n').length;
+    const before = text.lastIndexOf(words, from), after = text.indexOf(words, from), far = at => Math.abs(place(at).line - target.start.line);
+    const near = before < 0 || (after >= 0 && far(after) <= far(before)) ? after : before;
+    return near < 0 ? same : take(place(near), place(near + words.length));
+  }
   async prepareExplore(question, extra = {}) {
     const q = String(question || '').trim().slice(0, 2000);
     if (!q) {
       await this.returnToExplore();
       return null;
+    }
+    let curTarget = extra.target || this.wt.target;
+    const targetKey = extra.cid ? `cid:${extra.cid}`
+      : extra.scope === 'project' ? 'project'
+      : curTarget?.kind === 'selection' ? `selection:${curTarget.targetId}`
+      : 'feature';
+    let previous = extra.previous || null;
+    if (!previous && !extra.retry && this.wt.status !== 'stale' && this.draftRequest?.sessionId === this.wt.sessionId && this.draftRequest.targetKey === targetKey) {
+      const v = this.wt.view;
+      const answer = v?.sections?.length
+        ? v.sections.map(s => `${s.title}: ${s.text}`).join('\n\n')
+        : v?.story && this.story?.script
+          ? [...this.story.script.opening, ...this.story.script.pages.map(p => `${p.title}: ${p.beats.map(b => b.say).join(' ')}`)].join('\n\n')
+          : '';
+      if (answer) previous = { question: v.question || this.draftRequest.request.question, answer };
     }
     this.clearTour();
     this.player?.dispose();
@@ -2993,17 +3039,40 @@ class Review {
     const told = extra.format === 'story', results = told ? [...new Set([...this.wt.attachments, ...mentionedFiles(q, [...this.folders.keys()])])] : [];
     if (!told) this.closeStory(); // the next story takes over the tab instead
     const search = this.searchId = crypto.randomUUID();
+    const asked = [question, previous ? { ...extra, previous } : extra];
+    this.lastAsked = asked;
     const ledger = createLedger();
     const targets = [];
-    const curTarget = extra.target || this.wt.target;
+    const redacted = new Map();
 
     const change = extra.cid && await this.resolveChange(extra.cid);
-    if (extra.cid && !change) return;
-    if (change) targets.push(changeTarget(change, ledger));
     if (this.searchId !== search) return;
+    // The change was decided since its answer: a question that follows is about the code as it is now.
+    if (extra.cid && !change && previous && !extra.retry) return this.prepareExplore(question, { ...extra, cid: undefined, previous });
+    if (extra.cid && !change) {
+      this.searchId = null;
+      this.enterExplore({ mode: 'change' });
+      this.wt.status = 'stale';
+      this.wt.view = { title: 'Change updated', question: q, explanation: 'Return to review and ask about the latest change.' };
+      this.wt.bumpRevision();
+      this.sidebar.postWalkthrough(this.wt.project());
+      return null;
+    }
+    if (change) targets.push(changeTarget(change, ledger));
     this.enterExplore({ mode: extra.cid ? 'change' : 'explore' }); // before the search: the reader may leave while it runs
+    if (extra.ask) {
+      this.wt.status = 'waiting';
+      this.wt.staleReason = null;
+      this.wt.view = { title: q, question: q, cid: extra.cid, explanation: extra.scope === 'project' ? 'Looking at the file list' : 'Looking for the code' };
+      this.wt.bumpRevision();
+      this.sidebar.postWalkthrough(this.wt.project());
+    }
     if (!extra.cid && curTarget && curTarget.kind === 'selection' && curTarget.selectedText) {
+      curTarget = await this.selectionNow(curTarget);
+      if (this.searchId !== search) return;
+      if (!extra.target) this.wt.target = curTarget;
       const e1 = ledger.issue({ id: 'e1', kind: 'source', root: curTarget.root, rel: curTarget.rel, side: curTarget.side, startLine: curTarget.startLine, endLine: curTarget.endLine, startChar: curTarget.start.character, endChar: curTarget.end.character || null, text: curTarget.selectedText });
+      if (curTarget.sent) redacted.set(e1.id, curTarget.sent);
       targets.push({ targetId: curTarget.targetId, kind: 'selection', label: curTarget.label, evidenceIds: [e1.id] });
     } else if (!extra.cid && extra.scope !== 'project') {
       // Discover relevant files locally from workspace roots.
@@ -3025,7 +3094,8 @@ class Review {
           } catch { /* skip unreadable */ }
         }
       }
-      const cands = discoverCandidates(q, files);
+      let cands = discoverCandidates(q, files);
+      if (!cands.length && previous) cands = discoverCandidates(`${q} ${previous.question}`, files);
       const picked = cands.slice(0, 5);
       const eIds = [];
       picked.forEach(cand => {
@@ -3036,6 +3106,7 @@ class Review {
         const e = Math.min(lines.length, (cand.line || 1) + 25);
         const excerpt = lines.slice(s - 1, e).join('\n');
         const ev = ledger.issue({ kind: 'source', root: cand.root, rootAlias: cand.rootAlias, rel: cand.rel, side: 'new', startLine: s, endLine: e, text: excerpt });
+        redacted.set(ev.id, redactSelection(src.text, { line: s - 1, character: 0 }, { line: e - 1, character: lines[e - 1].length }));
         eIds.push(ev.id);
       });
       const root0 = (picked[0] && picked[0].root) || [...this.folders.keys()][0] || '';
@@ -3049,10 +3120,10 @@ class Review {
     if (this.searchId !== search) return;
     if (extra.reason) attachReason(ledger, { kind: extra.reason.kind || 'requirement', text: extra.reason.text });
     const mode = extra.cid ? 'change' : (curTarget && curTarget.kind === 'selection' ? 'selection' : 'feature');
-    const built = buildWalkthroughRequest({ mode, question: q, targets, ledger });
+    const built = buildWalkthroughRequest({ mode, question: q, targets, ledger, previous, redacted });
     if (!built.ok) {
       this.wt.status = 'error';
-      this.wt.view = { title: 'Could not build request', explanation: built.error };
+      this.wt.view = { title: 'Could not build request', question: q, explanation: built.error, canRetry: true };
       this.wt.bumpRevision();
       this.sidebar.postWalkthrough(this.wt.project());
       return built;
@@ -3061,10 +3132,18 @@ class Review {
     const around = told && change && built.request.evidence.length ? await readLines(canonicalRoot(change.root), change.path) : null;
     if (this.searchId !== search) return;
     if (around) {
-      const startLine = Math.max(1, change.hunk.newStart - STORY_CONTEXT_LINES), endLine = Math.min(around.length, change.hunk.newEnd + STORY_CONTEXT_LINES);
-      const { id } = ledger.issue({ kind: 'source', root: change.root, rel: change.path, side: 'new', startLine, endLine, text: around.slice(startLine - 1, endLine).join('\n') });
-      const sent = ledger.toPublic().find(e => e.id === id);
-      built.request.evidence.push({ ...sent, text: redactText(sent.text, true).text });
+      const size = v => Buffer.byteLength(JSON.stringify(v), 'utf8'), clean = redactText(around.join('\n'), true).text.split('\n');
+      // 300 bytes for what goes around the lines: their numbers, the id and so on.
+      const room = Math.min(MAX_EVIDENCE_BYTES - size(built.request.evidence) - size(built.request.previous || ''), MAX_PROMPT_BYTES - built.stats.bytes) - 300 - 2 * size(change.path);
+      const { newStart, newEnd } = change.hunk;
+      let from = Math.max(1, newStart - STORY_CONTEXT_LINES), to = Math.min(around.length, newEnd + STORY_CONTEXT_LINES);
+      let bytes = clean.slice(from - 1, to).reduce((n, line) => n + size(line), 0);
+      // What does not fit is left out from the far ends, so the code nearest to the change stays.
+      while (from <= to && (built.stats.totalLines + to - from + 1 > MAX_EVIDENCE_LINES || bytes > room)) bytes -= size(clean[newStart - from >= to - newEnd ? from++ - 1 : to-- - 1]);
+      if (from <= to) {
+        const { id } = ledger.issue({ kind: 'source', root: change.root, rel: change.path, side: 'new', startLine: from, endLine: to, text: around.slice(from - 1, to).join('\n') });
+        built.request.evidence.push({ ...ledger.toPublic().find(e => e.id === id), text: clean.slice(from - 1, to).join('\n') });
+      }
     }
     const cfg = this.getAgentConfig();
     const explCfg = this.explanationConfig();
@@ -3072,10 +3151,10 @@ class Review {
       ? cfg.endpoint
       : (activeDefaultLabel(explCfg) || cfg.endpoint || null);
     const preview = buildScopePreview({ endpoint: defaultDest, model: explCfg.chain?.[0] === 'openai' ? cfg.model : (explCfg.chain?.length ? null : cfg.model || null), request: built.request, stats: built.stats });
-    this.draftRequest = { cid: extra.cid, request: built.request, stats: built.stats, ledger, preview, results, asked: [question, extra], ...(told ? { format: 'story' } : {}), ...(extra.scope === 'project' ? { scope: 'project' } : {}) };
+    this.draftRequest = { cid: extra.cid, sessionId: this.wt.sessionId, targetKey, request: built.request, stats: built.stats, ledger, preview, results, asked, ...(told ? { format: 'story' } : {}), ...(extra.scope === 'project' ? { scope: 'project' } : {}) };
     if (extra.ask && (built.request.evidence.length || results.length || extra.scope === 'project')) return this.answerQuestion(this.draftRequest);
     this.wt.status = 'preview';
-    this.wt.view = { title: 'Scope preview', explanation: built.request.evidence.length ? undefined : 'No matching code found. Try a symbol name or select code in the editor.', scopePreview: this.sendablePreview(this.draftRequest), configured: cfg.configured };
+    this.wt.view = { title: 'Scope preview', cid: extra.cid, explanation: built.request.evidence.length ? undefined : 'No matching code found. Try a symbol name or select code in the editor.', scopePreview: this.sendablePreview(this.draftRequest), configured: cfg.configured };
     this.wt.bumpRevision();
     this.sidebar.postWalkthrough(this.wt.project());
     return preview;
@@ -3097,7 +3176,7 @@ class Review {
     const rt = stops.length && this.ensureRuntime();
     if (!rt) {
       this.wt.status = 'error';
-      this.wt.view = { ...answer, explanation: this.runtimeError || 'No matching workspace source. Select the code and ask again.' };
+      this.wt.view = { ...answer, explanation: this.runtimeError || 'No matching workspace source. Select the code and ask again.', canRetry: true };
       this.wt.bumpRevision();
       return this.sidebar.postWalkthrough(this.wt.project());
     }
@@ -3321,7 +3400,7 @@ class Review {
     this.genAbort = null;
     if (!res.ok) {
       this.wt.status = 'error';
-      this.wt.view = { title: 'Explanation failed', explanation: res.error, scopePreview: draft.preview, configured: true };
+      this.wt.view = { title: 'Explanation failed', question: draft.request.question, explanation: res.error, canRetry: true, scopePreview: draft.preview, configured: true };
       this.wt.bumpRevision();
       this.sidebar.postWalkthrough(this.wt.project());
       return res;
@@ -3345,14 +3424,15 @@ class Review {
     vscode.window.setStatusBarMessage('Copied walkthrough request JSON to clipboard', 3500);
     return json;
   }
-  async showMap() {
-    this.enterExplore({ fresh: true, mode: 'explore' });
+  async showMap(focusId) {
+    const focus = typeof focusId === 'string' && focusId ? focusId : undefined;
+    if (!focus) this.enterExplore({ fresh: true, mode: 'explore' });
     const search = this.searchId = crypto.randomUUID();
     const rt = this.ensureRuntime();
     if (!rt) return null;
-    await rt.map.show({});
+    if (!focus || !rt.map.scopedView(focus)) await rt.map.show({});
     if (this.searchId !== search) return;
-    const sv = rt.map.scopedView();
+    const sv = rt.map.scopedView(focus);
     if (sv) {
       this.wt.view = {
         currentStopId: sv.focusId || 'map',
@@ -3496,6 +3576,10 @@ class Review {
       }
       case 'explore':
         return this.prepareExplore(msg.question, { cid: msg.cid, ask: true, ...(msg.scope === 'project' ? { scope: 'project' } : {}), ...(msg.format === 'story' ? { format: 'story' } : {}) });
+      case 'retry': {
+        const asked = this.draftRequest?.asked || this.lastAsked;
+        return asked && this.prepareExplore(asked[0], { ...asked[1], retry: true });
+      }
       case 'showStory':
         return this.showStory();
       case 'openPin':
@@ -3540,7 +3624,7 @@ class Review {
       case 'copyExample':
         return this.copyExample();
       case 'mapFocus':
-        return this.showMap();
+        return this.showMap(msg.nodeId);
       case 'configureAgent':
         return this.configureAgent();
       case 'play':
@@ -3569,28 +3653,43 @@ class Review {
           else if (msg.index !== undefined || msg.frameId) this.player.seek(msg.frameId || msg.index);
         }
         return;
-      case 'cancel':
+      case 'cancel': {
+        const running = !!(this.genAbort || this.searchId);
+        const draft = this.genAbort ? this.draftRequest : null;
+        const question = draft?.request.question || this.lastAsked?.[0] || this.wt.view?.question || '';
         this.searchId = null;
-        if (this.genAbort && this.draftRequest) {
-          this.wt.status = 'preview';
-          this.wt.view = { title: 'Scope preview', question: this.draftRequest.request.question, scopePreview: this.sendablePreview(this.draftRequest), configured: this.getAgentConfig().configured };
+        if (this.genAbort) { this.genAbort.abort(); this.genAbort = null; this.closeStory(); }
+        if (running) {
+          this.wt.status = 'local';
+          this.wt.view = {
+            title: 'Cancelled',
+            question,
+            cid: this.lastAsked?.[1].cid,
+            explanation: question,
+            canRetry: !!(draft?.asked || this.lastAsked),
+            scopePreview: draft ? this.sendablePreview(draft) : undefined,
+            configured: this.getAgentConfig().configured,
+          };
           this.wt.bumpRevision();
         }
-        if (this.genAbort) { this.genAbort.abort(); this.genAbort = null; this.closeStory(); }
         this.wt.cancelRequest(msg.requestId);
         return this.sidebar.postWalkthrough(this.wt.project());
+      }
       case 'end':
       case 'back':
         this.clearTour();
         this.closeStory();
         this.searchId = null;
         this.genAbort?.abort();
+        this.genAbort = null;
         if (msg.action === 'back' && this.wt.returnStack.length > 0) {
           this.wt.popNested();
           return this.sidebar.postWalkthrough(this.wt.project());
         }
         if (this.player) { this.player.dispose(); this.player = null; }
         this.importDraft = null;
+        this.draftRequest = null;
+        this.lastAsked = null;
         this.paneMode = 'inbox';
         this.wt.end();
         return this.sidebar.postWalkthrough(this.wt.project());
@@ -3694,15 +3793,12 @@ async function activate(context) {
     w.onDidChangeTextDocument(safe(async e => {
       if (e.contentChanges.length && r.activeTour?.steps.some(step => step.uri === e.document.uri.toString())) {
         r.clearTour();
-        r.wt.status = 'stale';
-        r.wt.view = { title: 'Code changed', explanation: 'Select the updated code and ask again.' };
-        r.wt.target = null;
-        r.wt.bumpRevision();
+        r.wt.invalidate('Code changed. Refresh explanation');
         r.sidebar.postWalkthrough(r.wt.project());
       }
       if (e.document.uri.scheme !== 'file') return;
       const fm = r.find(e.document.uri);
-      if (fm && r.wt) r.wt.onEnvironmentChange({ kind: 'buffer', root: fm.root, rel: fm.rel, version: e.document.version });
+      if (fm && e.contentChanges.length) r.envChanged({ kind: 'buffer', root: fm.root, rel: fm.rel, version: e.document.version });
       if (!e.document.isDirty && e.contentChanges.length) { const text = e.document.getText(); await r.user(e.document.uri, (t, rel) => t.reloaded(rel, text)); }
       else { r.lensChanged.fire(); for (const ed of vscode.window.visibleTextEditors) if (ed.document === e.document) await r.decorate(ed); }
     })),
@@ -3725,7 +3821,7 @@ async function activate(context) {
       await r.refresh();
     })),
     ...(typeof w.onDidChangeConfiguration === 'function'
-      ? [w.onDidChangeConfiguration(safe(async e => { if (e.affectsConfiguration('agentReview')) { if (e.affectsConfiguration('agentReview.fontSize') && typeof r.sidebar.postFontSize === 'function') { r.sidebar.postFontSize(r.fontSize()); await r.postAiState(); } if (!r.cfg('explain.automatic', true)) r.cancelExplanation(); if (e.affectsConfiguration('agentReview.voice')) { if (!r.cfg('voice.enabled', false)) r.voice.stop(); if (e.affectsConfiguration('agentReview.voice.speed')) r.voiceSpeedChanged(); await r.storyVoice(); await r.postAiState(); } if (r.wt && !['fontSize', 'explain.automatic', 'voice'].some(k => e.affectsConfiguration(`agentReview.${k}`))) r.wt.onEnvironmentChange({ kind: 'config' }); await r.syncWorkspaceFolders(); await r.decorateAll(); } }))]
+      ? [w.onDidChangeConfiguration(safe(async e => { if (e.affectsConfiguration('agentReview')) { if (e.affectsConfiguration('agentReview.fontSize') && typeof r.sidebar.postFontSize === 'function') { r.sidebar.postFontSize(r.fontSize()); await r.postAiState(); } if (!r.cfg('explain.automatic', true)) r.cancelExplanation(); if (e.affectsConfiguration('agentReview.voice')) { if (!r.cfg('voice.enabled', false)) r.voice.stop(); if (e.affectsConfiguration('agentReview.voice.speed')) r.voiceSpeedChanged(); await r.storyVoice(); await r.postAiState(); } if (!['fontSize', 'explain.automatic', 'voice'].some(k => e.affectsConfiguration(`agentReview.${k}`))) r.envChanged({ kind: 'config' }); await r.syncWorkspaceFolders(); await r.decorateAll(); } }))]
       : []),
     { dispose: () => { r.voice.stop(); r.closeStory(); r.closeReading(); r.cancelExplanation(); r.genAbort?.abort(); clearTimeout(r.announceTimer); clearTimeout(r.writeTimer); clearTimeout(r.focusTimer); if (r.player) r.player.dispose(); if (r.runtime) { r.activeTour = null; r.runtime.dispose(); } for (const k of [...r.folders.keys()]) r.removeFolder(k); } },
   );

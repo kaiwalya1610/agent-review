@@ -4,7 +4,7 @@
 function client() {
   const api = acquireVsCodeApi(), root = document.getElementById('root');
   const kept = (api.getState && api.getState()) || {};
-  const ui = { query: '', filter: 'all', view: kept.view || 'timeline', expanded: new Set(), collapsedSecs: new Set(), showKeys: false, kbdIndex: -1, resume: 0, last: null, overviewOpen: kept.overviewOpen === true, showAll: kept.showAll === true, dry: null, rematch: null, idFilter: null, showCard: false, announced: '', step: '', acted: '', holdUntil: 0, exp: new Map(), reveal: false, redrawing: false, amount: null, revealNode: null, open: new Set(), pane: 'inbox', mounted: false, wt: null, wtSessionId: '', wtRevision: -1, viewInstanceId: null, draftSeq: 0, askDraft: '', numDraft: '', scope: kept.scope === 'project' ? 'project' : 'files', format: kept.format === 'tour' ? 'tour' : 'story', aiAsked: false, lastSel: null, scrollByPane: { inbox: 0, explore: 0, insights: 0, ai: 0 },
+  const ui = { query: '', filter: 'all', view: kept.view || 'timeline', expanded: new Set(), collapsedSecs: new Set(), showKeys: false, kbdIndex: -1, resume: 0, last: null, overviewOpen: kept.overviewOpen === true, showAll: kept.showAll === true, dry: null, rematch: null, idFilter: null, showCard: false, announced: '', step: '', acted: '', holdUntil: 0, exp: new Map(), reveal: false, redrawing: false, amount: null, revealNode: null, open: new Set(), pane: 'inbox', mounted: false, wt: null, wtSessionId: '', wtRevision: -1, viewInstanceId: null, draftSeq: 0, askDraft: '', numDraft: '', askHint: '', sending: null, wtRows: [], scope: kept.scope === 'project' ? 'project' : 'files', format: kept.format === 'tour' ? 'tour' : 'story', aiAsked: false, lastSel: null, scrollByPane: { inbox: 0, explore: 0, insights: 0, ai: 0 },
     sort: kept.sort || { key: 'risk', dir: -1 }, cols: new Set(kept.cols || ['lines', 'risk']), colsPinned: new Set(), narrowTable: false, picked: new Set(), page: 0, charts: {}, map: null, entered: '', ai: null, aiDrafts: {}, fontSize: 14 };
   const applyFontSize = value => {
     const num = Number(value);
@@ -18,9 +18,19 @@ function client() {
   let shellEl = null, inboxEl = null, exploreEl = null, insightsEl = null, aiEl = null, tabInbox = null, tabExplore = null, tabInsights = null, tabAi = null, tipEl = null;
   let askInput = null, numInput = null;
   const saveScroll = () => { if (typeof window.scrollY === 'number') ui.scrollByPane[ui.pane] = window.scrollY; };
-  const postWt = (action, extra) => api.postMessage({ type: 'walkthrough', action, sessionId: ui.wtSessionId || undefined, revision: ui.wtRevision >= 0 ? ui.wtRevision : undefined, viewInstanceId: ui.viewInstanceId || undefined, ...(extra || {}) });
+  const postWt = (action, extra) => {
+    if (action === 'cancel' || action === 'end' || (action === 'resumeReview' && extra?.end)) ui.sending = null;
+    api.postMessage({ type: 'walkthrough', action, sessionId: ui.wtSessionId || undefined, revision: ui.wtRevision >= 0 ? ui.wtRevision : undefined, viewInstanceId: ui.viewInstanceId || undefined, ...(extra || {}) });
+  };
   // Every question asked in the Ask pane names its scope and form; the page only ever sends the values the host accepts.
-  const postAsk = extra => postWt('explore', { ...extra, ...(ui.format === 'story' ? { format: 'story' } : {}), ...(ui.scope === 'project' ? { scope: 'project' } : {}) });
+  const postAsk = extra => {
+    const msg = { ...extra, ...(ui.format === 'story' ? { format: 'story' } : {}), ...(ui.scope === 'project' ? { scope: 'project' } : {}) };
+    const key = JSON.stringify([String(msg.question || '').trim(), msg.format || '', msg.scope || '', msg.mode || '', msg.cid || '']);
+    if (ui.sending === key) return;
+    ui.sending = key;
+    ui.askHint = '';
+    postWt('explore', msg);
+  };
   const postAi = (action, extra) => api.postMessage({ type: 'ai', action, ...(extra || {}) });
   const sendPresentation = (extra) => {
     const scrollAnchor = typeof window.scrollY === 'number' ? window.scrollY : 0;
@@ -1111,10 +1121,16 @@ function client() {
   function renderExplore(w) {
     ensureMount();
     const ae = document.activeElement, prevKey = ae && ae.dataset && ae.dataset.key;
+    const inExplore = !!(ae && exploreEl.contains(ae));
+    const prevRow = inExplore && prevKey && ui.wtRows.find(r => r.keys.includes(prevKey));
+    const prevIdx = prevRow ? prevRow.keys.indexOf(prevKey) : -1;
     const sel = (prevKey === 'wt|ask' || prevKey === 'wt|numeric') ? [ae.selectionStart, ae.selectionEnd] : null;
     ui.open = new Set([...document.querySelectorAll('details[open]')].map(d => d.dataset.key));
     exploreEl.replaceChildren();
     askInput = null; numInput = null;
+    const rows = [];
+    const track = (id, bar, ...btns) => { bar.append(...btns); rows.push({ id, keys: btns.map(b => b.dataset.key), btns }); return bar; };
+    let cardBox = null;
 
     const box = el('div', 'ex-box');
     const status = w?.status && !['local', 'ready', 'waiting'].includes(w.status) ? w.status : '';
@@ -1129,12 +1145,10 @@ function client() {
     if (w && w.staleReason) {
       const sb = el('div', 'ex-status stale');
       sb.append(el('div', '', w.staleReason));
-      const acts = el('div', 'bar');
-      acts.append(
-        localBtn('Refresh', 'line', 'wt|refresh', 'Refresh against current code', () => postAsk({ question: ui.askDraft })),
+      sb.append(track('stale', el('div', 'bar'),
+        localBtn('Ask again', 'line', 'wt|refresh', 'Ask again against current code', () => postWt('retry')),
         localBtn('Close', 'line', 'wt|end', 'Close walkthrough', () => postWt('end')),
-      );
-      sb.append(acts);
+      ));
       box.append(sb);
     }
 
@@ -1151,20 +1165,23 @@ function client() {
     box.append(heading);
 
     const askWrap = el('div', 'ex-ask');
-    const askLbl = el('label', 'sr-only', 'Ask about a feature or symbol');
+    const askFor = ui.scope !== 'project' && w?.view?.cid ? 'Ask about this change' : 'Ask about a feature or symbol';
+    const askLbl = el('label', 'sr-only', askFor);
     askLbl.setAttribute('for', 'ar-ask');
     const inp = el('input', '');
-    inp.id = 'ar-ask'; inp.type = 'text'; inp.placeholder = 'Ask about a feature or symbol';
+    inp.id = 'ar-ask'; inp.type = 'text'; inp.placeholder = askFor;
     inp.value = ui.askDraft;
     inp.dataset.key = 'wt|ask';
+    let hintEl = null;
     inp.oninput = () => {
       ui.askDraft = inp.value;
+      if (ui.askHint) { ui.askHint = ''; if (hintEl) { hintEl.textContent = ''; hintEl.hidden = true; } }
       sendPresentation({ selectionStart: inp.selectionStart, selectionEnd: inp.selectionEnd, controlId: 'wt|ask' });
     };
     const submit = () => {
       const question = ui.askDraft.trim();
       if (!question) return inp.focus({ preventScroll: true });
-      postAsk({ question });
+      postAsk({ question, cid: ui.wt?.view?.cid });
     };
     inp.onkeydown = e => {
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); ui.askDraft = ''; inp.value = ''; sendPresentation({ selectionStart: 0, selectionEnd: 0, controlId: 'wt|ask' }); }
@@ -1174,19 +1191,21 @@ function client() {
     const goBtn = localBtn('Ask', 'main', 'wt|go', 'Ask for a walkthrough', submit);
     askWrap.append(askLbl, inp, goBtn);
     box.append(askWrap);
+    if (ui.askHint) {
+      hintEl = el('div', 'small dim', ui.askHint);
+      hintEl.setAttribute('role', 'status');
+      box.append(hintEl);
+    }
 
     // The provider's name is only known after the AI state has been posted once.
     if (ui.scope === 'project' && !ui.ai && !ui.aiAsked) { ui.aiAsked = true; postAi('refresh'); }
     const scope = el('div', 'ex-scope'), segs = el('div', 'row');
-    let scopeAgain = null;
     const choose = (name, label, options) => {
       const seg = el('div', 'seg');
       seg.setAttribute('role', 'group');
       seg.setAttribute('aria-label', label);
       for (const [value, text, hint] of options) {
-        const b = localBtn(text, '', `wt|${name}|${value}`, hint, () => { ui[name] = value; keep(); renderExplore(ui.wt); }, ui[name] === value);
-        if (prevKey === b.dataset.key) scopeAgain = b;
-        seg.append(b);
+        seg.append(localBtn(text, '', `wt|${name}|${value}`, hint, () => { ui[name] = value; keep(); renderExplore(ui.wt); }, ui[name] === value));
       }
       segs.append(seg);
     };
@@ -1213,7 +1232,11 @@ function client() {
     const entry = el('div', 'bar sources');
     entry.append(
       localBtn('Use selection', '', 'wt|selection', 'Explain the active editor selection', () => postWt('exploreSelection')),
-      localBtn('Find symbol', '', 'wt|symbol', 'Find a symbol to follow', () => postAsk({ mode: 'symbol', question: ui.askDraft })),
+      localBtn('Find symbol', '', 'wt|symbol', 'Find a symbol to follow', () => {
+        const question = ui.askDraft.trim();
+        if (!question) { ui.askHint = 'Name a function or class'; renderExplore(ui.wt); if (askInput) askInput.focus({ preventScroll: true }); return; }
+        postAsk({ mode: 'symbol', question });
+      }),
       localBtn('Project map', '', 'wt|map', 'Show a scoped project map', () => postWt('mapFocus', {})),
     );
     box.append(entry);
@@ -1238,18 +1261,16 @@ function client() {
         el('div', 'small', `${w.importPreview.type} · ${w.importPreview.label}`),
         el('div', 'small dim', `${w.importPreview.frameCount} frames · ${w.importPreview.hasBindings ? 'Source-bound' : 'Detached example (no source bindings)'}`),
       );
-      const ibar = el('div', 'bar');
-      ibar.append(
+      imp.append(track('import', el('div', 'bar'),
         localBtn('Load example', 'main', 'wt|confirmImport', 'Load previewed example', () => postWt('confirmImport', { previewId: w.importPreview.id })),
         localBtn('Discard', 'line', 'wt|discardImport', 'Discard import preview', () => postWt('discardImport', { previewId: w.importPreview.id })),
-      );
-      imp.append(ibar);
+      ));
       box.append(imp);
     }
 
     if (w && w.view) {
       const v = w.view;
-      const cardBox = el('section', `answer${ui.entered === `wt|${v.title}` ? '' : ' enter'}`);
+      cardBox = el('section', `answer${ui.entered === `wt|${v.title}` ? '' : ' enter'}`);
       ui.entered = `wt|${v.title}`;
       if (v.title) cardBox.append(el('h3', '', v.title));
       if (v.provider) {
@@ -1270,12 +1291,10 @@ function client() {
       if (v.choice && v.choice.text) cardBox.append(el('div', 'small dim', `Why this way (${v.choice.basis}): ${v.choice.text}`));
       if (v.recap) cardBox.append(el('div', 'ex-status small', `Recap: ${v.recap}`));
       if (v.story) {
-        const bar = el('div', 'bar');
-        bar.append(
+        cardBox.append(track('story', el('div', 'bar'),
           localBtn('Open the story', 'main', 'wt|showStory', 'Go to the story where you left it', () => postWt('showStory')),
           localBtn('Finish', 'line', 'wt|finish', 'Close the story and return to review', () => postWt('resumeReview', { end: true })),
-        );
-        cardBox.append(bar);
+        ));
       }
       if (v.pins?.length) {
         const list = el('div', 'ex-reads');
@@ -1285,11 +1304,11 @@ function client() {
       if (v.resultsRead?.length) cardBox.append(details('wt|resultsRead', `Results read (${v.resultsRead.length})`, ...v.resultsRead.map(name => el('div', 'small mono', name))));
       if (v.resultsNotRead?.length) cardBox.append(details('wt|resultsNotRead', `Not read (${v.resultsNotRead.length})`, ...v.resultsNotRead.map(line => el('div', 'small', line))));
       if (v.location) {
-        const snav = el('div', 'bar');
-        if (v.stopIndex > 0) snav.append(localBtn('Previous stop', 'line', 'wt|prevStop', 'Previous explanation stop', () => postWt('answerStep', { delta: -1 })));
-        if (v.stopIndex + 1 < v.stopTotal) snav.append(localBtn('Next stop', 'main', 'wt|nextStop', 'Next explanation stop', () => postWt('answerStep', { delta: 1 })));
-        snav.append(localBtn(v.stopIndex + 1 === v.stopTotal ? 'Finish' : 'End tour', 'line', 'wt|finish', 'End walkthrough and return to review', () => postWt('resumeReview', { end: true })));
-        cardBox.append(snav);
+        const stopBtns = [];
+        if (v.stopIndex > 0) stopBtns.push(localBtn('Previous stop', 'line', 'wt|prevStop', 'Previous explanation stop', () => postWt('answerStep', { delta: -1 })));
+        if (v.stopIndex + 1 < v.stopTotal) stopBtns.push(localBtn('Next stop', 'main', 'wt|nextStop', 'Next explanation stop', () => postWt('answerStep', { delta: 1 })));
+        stopBtns.push(localBtn(v.stopIndex + 1 === v.stopTotal ? 'Finish' : 'End tour', 'line', 'wt|finish', 'End walkthrough and return to review', () => postWt('resumeReview', { end: true })));
+        cardBox.append(track('stops', el('div', 'bar'), ...stopBtns));
       }
       if (v.filesRead?.length) {
         const list = el('div', 'ex-reads');
@@ -1310,14 +1329,15 @@ function client() {
           el('div', 'small', `Destination: ${sp.destination}${sp.model ? ` (${sp.model})` : ''}`),
           el('div', 'small dim', `${sp.fileCount} files · ${sp.evidenceCount} excerpts · ${sp.bytes} bytes${sp.redactions ? ` · ${sp.redactions} redacted` : ''}`),
         );
-        const sbar = el('div', 'bar');
-        sbar.append(
+        pbox.append(track('scope', el('div', 'bar'),
           localBtn('AI providers', 'line', 'wt|authorize', 'Configure default AI provider and fallback chain', () => switchPane('ai')),
           localBtn(v.configured ? 'Send once' : 'Set up endpoint', 'main', 'wt|generate', 'Send this approved packet to your configured OpenAI-compatible endpoint', () => v.configured ? postWt('generate') : switchPane('ai')),
           localBtn('Copy request', 'line', 'wt|copyRequest', 'Copy request JSON for manual paste', () => postWt('copyRequest')),
-        );
-        pbox.append(sbar);
+        ));
         cardBox.append(v.offer ? details('wt|otherWays', 'Other ways to answer this', pbox) : pbox);
+      }
+      if ((v.canRetry || w.status === 'error') && w.status !== 'waiting') {
+        cardBox.append(track('retry', el('div', 'bar'), localBtn('Ask again', v.scopePreview ? 'line' : 'main', 'wt|retry', 'Ask this question again', () => postWt('retry'))));
       }
       if (v.followUps && v.followUps.length) {
         const more = section('Ask next');
@@ -1331,12 +1351,10 @@ function client() {
       if (v.trace) {
         const tr = renderTrace({ el, btn: localBtn, busy: () => ui.redrawing }, v.trace, (act, extra) => postWt(act === 'next' || act === 'prev' || act === 'play' || act === 'pause' || act === 'reset' || act === 'reveal' ? act : 'frame', { ...extra, ...(act === 'viewMode' ? { viewMode: extra.mode } : {}) }));
         cardBox.append(tr.top);
-        const ttools = el('div', 'bar');
-        ttools.append(
+        cardBox.append(track('trace', el('div', 'bar'),
           localBtn(w.questionsEnabled === false ? 'Show questions again' : 'Skip questions', 'line', 'wt|questions', 'Toggle prediction questions for this session', () => postWt('setQuestions', { enabled: w.questionsEnabled === false })),
           localBtn('Copy example JSON', 'line', 'wt|copyExample', 'Copy standalone example JSON', () => postWt('copyExample', { blockId: v.trace.blockId })),
-        );
-        cardBox.append(ttools);
+        ));
       }
       for (const blk of v.blocks || []) {
         if (blk.type === 'route') cardBox.append(renderRoute({ el, btn: localBtn }, blk, n => postWt('mapFocus', { nodeId: n.id })).top);
@@ -1363,9 +1381,9 @@ function client() {
       if (w.status === 'waiting') cardBox.append(localBtn('Cancel', 'line', 'wt|cancel', 'Cancel pending request', () => postWt('cancel')));
       box.append(cardBox);
     } else if (w && w.status === 'waiting') {
-      const wb = el('section', 'answer');
-      wb.append(el('div', 'by', 'Reading the code…'), skeleton('Waiting for the explanation'), localBtn('Cancel', 'line', 'wt|cancel', 'Cancel pending request', () => postWt('cancel')));
-      box.append(wb);
+      cardBox = el('section', 'answer');
+      cardBox.append(el('div', 'by', 'Reading the code…'), skeleton('Waiting for the explanation'), localBtn('Cancel', 'line', 'wt|cancel', 'Cancel pending request', () => postWt('cancel')));
+      box.append(cardBox);
     } else {
       const ideas = el('section', 'ideas');
       ideas.append(el('div', 'clabel', 'Start with'));
@@ -1400,15 +1418,24 @@ function client() {
     );
     box.append(details('wt|settings', 'AI providers and examples', settings));
 
+    ui.wtRows = rows;
     exploreEl.append(box);
     if (prevKey?.startsWith('quiz|')) document.getElementById(ae.id)?.focus({ preventScroll: true });
-    else if (scopeAgain) scopeAgain.focus({ preventScroll: true });
     else if (prevKey === 'wt|ask' && askInput) {
       askInput.focus({ preventScroll: true });
       if (sel && sel[0] !== null && askInput.setSelectionRange) askInput.setSelectionRange(sel[0], sel[1]);
     } else if (prevKey === 'wt|numeric' && numInput) {
       numInput.focus({ preventScroll: true });
       if (sel && sel[0] !== null && numInput.setSelectionRange) numInput.setSelectionRange(sel[0], sel[1]);
+    } else if (inExplore && prevKey) {
+      const exBtns = [...document.querySelectorAll('button')].filter(b => exploreEl.contains(b));
+      const row = prevRow && rows.find(r => r.id === prevRow.id);
+      const cardBtns = cardBox ? exBtns.filter(b => cardBox.contains(b)) : [];
+      const again = exBtns.find(b => b.dataset.key === prevKey)
+        || (row && row.btns[Math.min(prevIdx, row.btns.length - 1)])
+        || cardBtns.find(b => /\bmain\b/.test(b.className))
+        || cardBtns[0];
+      if (again) again.focus({ preventScroll: true });
     }
   }
 
@@ -1699,6 +1726,7 @@ function client() {
     ui.wtSessionId = d.sessionId || '';
     ui.wtRevision = typeof d.revision === 'number' ? d.revision : 0;
     ui.wt = d;
+    if (d.status !== 'waiting') ui.sending = null;
     ensureMount();
     if (restored) {
       if (typeof d.presentation.questionDraft === 'string') ui.askDraft = d.presentation.questionDraft;
@@ -1723,7 +1751,7 @@ function client() {
     } else {
       requestExplanation();
       exploreEl.replaceChildren();
-      if (!d.presentation && !d.view) ui.askDraft = ui.numDraft = ''; // the walkthrough ended; the host keeps the drafts of one that is only out of sight
+      if (d.ended) ui.askDraft = ui.numDraft = ui.askHint = ''; // clear drafts only when the walkthrough actually ended
     }
   }
   function draw(s) {
@@ -2068,8 +2096,7 @@ function client() {
           }
           return;
         }
-        if (e.key === 'Escape') { e.preventDefault(); postWt('back'); }
-        else if (e.key === '1') switchPane('inbox');
+        if (e.key === '1' || e.key === 'Escape') { e.preventDefault(); switchPane('inbox'); }
         else if (e.key === '3') switchPane('insights');
         else if (e.key === '4') switchPane('ai');
         return;

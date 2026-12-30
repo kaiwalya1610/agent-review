@@ -122,3 +122,24 @@ test('origin save preserves guide returnStack without clearing it', () => {
   assert.deepEqual(s.origin.guide.returnStack, ['a']);
   assert.equal(s.origin.filters.filter, 'risk');
 });
+
+test('2.6: saveOrigin copies guide.only without sharing the Set', () => {
+  const { s } = makeFixture();
+  const only = new Set(['f1']);
+  s.saveOrigin({ guide: { active: true, order: ['a'], only } });
+  only.add('f2');
+  assert.deepEqual([...s.origin.guide.only], ['f1']);
+});
+
+test('2.8: projection sets ended only after end() and clears it on re-entering or starting', () => {
+  const { s } = makeFixture();
+  assert.equal(s.start({ mode: 'explore' }).ended, undefined);
+  assert.equal(s.setMode('inbox').ended, undefined);
+  assert.equal(s.setMode('explore').ended, undefined);
+  assert.equal(s.end().ended, true);
+  // resumeReview({ end: true }) calls end() then setMode('inbox'): ended stays true until a walkthrough resumes/starts.
+  assert.equal(s.setMode('inbox').ended, true);
+  assert.equal(s.setMode('explore').ended, undefined);
+  assert.equal(s.end().ended, true);
+  assert.equal(s.start({ mode: 'explore' }).ended, undefined);
+});
