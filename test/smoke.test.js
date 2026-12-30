@@ -54,7 +54,7 @@ test('extension activates, announces once, and drives commands including undo/re
     global.__ar.make = (root2, store2) => { const x = new r.constructor({ subscriptions: [], storageUri: uri(store2) }); return x; };
     global.__ar.vs = vs;
     assert.equal(ctx['agentReview.active'], false);
-    assert.equal(Object.keys(cmds).length, 37);
+    assert.equal(Object.keys(cmds).length, 42);
 
     const t = r.folders.get(root).tracker;
     for (const v of ['a\nB\nc\nd\n', 'a\nB\nC\nd\n']) { fs.writeFileSync(path.join(root, 'a.txt'), v); await t.changed(['a.txt']); await r.refreshing; }

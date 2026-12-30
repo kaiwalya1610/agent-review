@@ -47,7 +47,7 @@ const SECRET_PATTERNS = [
 ];
 
 // Files that usually hold secrets. Their contents never go to a model, whoever asks.
-const SECRET_FILE = /(^|\/)(\.env[^/]*|[^/]*\.env|\.(npmrc|netrc|pypirc|pgpass|htpasswd|git-credentials|vault-token|dockercfg)|\.docker\/config\.json|kubeconfig[^/]*|id_(rsa|ed25519|ecdsa|dsa)|credentials|[^/]*(credential|secret|service[-_]?account)[^/]*\.(json|ya?ml|toml|ini|txt|xml|properties|conf)|[^/]*\.(pem|key|p8|p12|pfx|jks|keystore|kdbx|ppk|tfstate|tfvars)(\.(json|backup))?)$/i;
+const SECRET_FILE = /(^|\/)(\.env[^/]*|[^/]*\.env|\.(npmrc|netrc|pypirc|pgpass|htpasswd|git-credentials|vault-token|dockercfg)|\.docker\/config\.json|kubeconfig[^/]*|id_(rsa|ed25519|ecdsa|dsa)|credentials|[^/]*(credential|secret|service[-_]?account|password)[^/]*\.(json|ya?ml|toml|ini|txt|xml|properties|conf|csv|tsv|jsonl|ndjson|log)|token\.json|[^/]*\.(pem|key|p8|p12|pfx|jks|keystore|kdbx|ppk|tfstate|tfvars)(\.(json|backup))?)$/i;
 
 function redactText(text, preserveLines = false) {
   let out = String(text ?? '');

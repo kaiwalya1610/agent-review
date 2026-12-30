@@ -4,7 +4,7 @@
 function client() {
   const api = acquireVsCodeApi(), root = document.getElementById('root');
   const kept = (api.getState && api.getState()) || {};
-  const ui = { query: '', filter: 'all', view: kept.view || 'timeline', expanded: new Set(), collapsedSecs: new Set(), showKeys: false, kbdIndex: -1, resume: 0, last: null, overviewOpen: kept.overviewOpen === true, showAll: kept.showAll === true, dry: null, rematch: null, idFilter: null, showCard: false, announced: '', step: '', acted: '', holdUntil: 0, exp: new Map(), reveal: false, redrawing: false, amount: null, revealNode: null, open: new Set(), pane: 'inbox', mounted: false, wt: null, wtSessionId: '', wtRevision: -1, viewInstanceId: null, draftSeq: 0, askDraft: '', numDraft: '', scope: kept.scope === 'project' ? 'project' : 'files', aiAsked: false, lastSel: null, scrollByPane: { inbox: 0, explore: 0, insights: 0, ai: 0 },
+  const ui = { query: '', filter: 'all', view: kept.view || 'timeline', expanded: new Set(), collapsedSecs: new Set(), showKeys: false, kbdIndex: -1, resume: 0, last: null, overviewOpen: kept.overviewOpen === true, showAll: kept.showAll === true, dry: null, rematch: null, idFilter: null, showCard: false, announced: '', step: '', acted: '', holdUntil: 0, exp: new Map(), reveal: false, redrawing: false, amount: null, revealNode: null, open: new Set(), pane: 'inbox', mounted: false, wt: null, wtSessionId: '', wtRevision: -1, viewInstanceId: null, draftSeq: 0, askDraft: '', numDraft: '', scope: kept.scope === 'project' ? 'project' : 'files', format: kept.format === 'tour' ? 'tour' : 'story', aiAsked: false, lastSel: null, scrollByPane: { inbox: 0, explore: 0, insights: 0, ai: 0 },
     sort: kept.sort || { key: 'risk', dir: -1 }, cols: new Set(kept.cols || ['lines', 'risk']), colsPinned: new Set(), narrowTable: false, picked: new Set(), page: 0, charts: {}, map: null, entered: '', ai: null, aiDrafts: {}, fontSize: 14 };
   const applyFontSize = value => {
     const num = Number(value);
@@ -14,13 +14,13 @@ function client() {
     if (document.body?.style?.setProperty) document.body.style.setProperty('--fs', `${px}px`);
   };
   // The page is thrown away whenever the sidebar is hidden; how the reader likes the list is not.
-  const keep = () => { if (api.setState) api.setState({ view: ui.view, overviewOpen: ui.overviewOpen, showAll: ui.showAll, sort: ui.sort, cols: [...ui.cols], scope: ui.scope }); };
+  const keep = () => { if (api.setState) api.setState({ view: ui.view, overviewOpen: ui.overviewOpen, showAll: ui.showAll, sort: ui.sort, cols: [...ui.cols], scope: ui.scope, format: ui.format }); };
   let shellEl = null, inboxEl = null, exploreEl = null, insightsEl = null, aiEl = null, tabInbox = null, tabExplore = null, tabInsights = null, tabAi = null, tipEl = null;
   let askInput = null, numInput = null;
   const saveScroll = () => { if (typeof window.scrollY === 'number') ui.scrollByPane[ui.pane] = window.scrollY; };
   const postWt = (action, extra) => api.postMessage({ type: 'walkthrough', action, sessionId: ui.wtSessionId || undefined, revision: ui.wtRevision >= 0 ? ui.wtRevision : undefined, viewInstanceId: ui.viewInstanceId || undefined, ...(extra || {}) });
-  // Every question asked in the Ask pane names its scope; the page only ever sends the one value the host accepts.
-  const postAsk = extra => postWt('explore', { ...extra, ...(ui.scope === 'project' ? { scope: 'project' } : {}) });
+  // Every question asked in the Ask pane names its scope and form; the page only ever sends the values the host accepts.
+  const postAsk = extra => postWt('explore', { ...extra, ...(ui.format === 'story' ? { format: 'story' } : {}), ...(ui.scope === 'project' ? { scope: 'project' } : {}) });
   const postAi = (action, extra) => api.postMessage({ type: 'ai', action, ...(extra || {}) });
   const sendPresentation = (extra) => {
     const scrollAnchor = typeof window.scrollY === 'number' ? window.scrollY : 0;
@@ -1177,17 +1177,33 @@ function client() {
 
     // The provider's name is only known after the AI state has been posted once.
     if (ui.scope === 'project' && !ui.ai && !ui.aiAsked) { ui.aiAsked = true; postAi('refresh'); }
-    const scope = el('div', 'ex-scope');
-    const seg = el('div', 'seg');
-    seg.setAttribute('role', 'group');
-    seg.setAttribute('aria-label', 'What to ask about');
+    const scope = el('div', 'ex-scope'), segs = el('div', 'row');
     let scopeAgain = null;
-    for (const [value, text, hint] of [['files', 'This code', 'Ask about the selected code or the change'], ['project', 'Whole project', 'Ask about any file of the project, including code that has not changed']]) {
-      const b = localBtn(text, '', `wt|scope|${value}`, hint, () => { ui.scope = value; keep(); renderExplore(ui.wt); }, ui.scope === value);
-      if (prevKey === b.dataset.key) scopeAgain = b;
-      seg.append(b);
+    const choose = (name, label, options) => {
+      const seg = el('div', 'seg');
+      seg.setAttribute('role', 'group');
+      seg.setAttribute('aria-label', label);
+      for (const [value, text, hint] of options) {
+        const b = localBtn(text, '', `wt|${name}|${value}`, hint, () => { ui[name] = value; keep(); renderExplore(ui.wt); }, ui[name] === value);
+        if (prevKey === b.dataset.key) scopeAgain = b;
+        seg.append(b);
+      }
+      segs.append(seg);
+    };
+    choose('format', 'How to explain it', [['story', 'Story', 'A drawn, spoken story in its own tab: pictures first, code when it matters'], ['tour', 'Code tour', 'Step through the code in the editor']]);
+    choose('scope', 'What to ask about', [['files', 'This code', 'Ask about the selected code or the change'], ['project', 'Whole project', 'Ask about any file of the project, including code that has not changed']]);
+    scope.append(segs);
+    if (ui.format === 'story') {
+      const files = el('div', 'ex-results');
+      (w?.attachments || []).forEach((name, i) => {
+        const chip = el('span', 'chip mono small', name);
+        chip.append(localBtn('Remove', 'link', `wt|unattach|${i}`, `Remove ${name}`, () => postWt('removeResult', { index: i })));
+        files.append(chip);
+      });
+      files.append(localBtn('Add results', 'link', 'wt|attach', 'Add result files or run folders, such as two backtests, to explain what changed between them', () => postWt('addResults')));
+      scope.append(files);
+      if (w?.attachments?.length) scope.append(el('div', 'small dim', 'Runs are measured and compared on this computer. A summary with a few sample rows is sent.'));
     }
-    scope.append(seg);
     if (ui.scope === 'project') {
       const to = ui.ai?.defaultLabel ? ` to ${ui.ai.defaultLabel}` : '';
       scope.append(el('div', 'small dim', `Sends your question, a list of file names and the code it picks${to}. Secret and git-ignored files are left out.`));
@@ -1246,17 +1262,33 @@ function client() {
       if (v.stopTitle) cardBox.append(el('div', 'small dim mono', `${v.stopTitle}${v.stopTotal > 1 ? ` · Stop ${v.stopIndex + 1} of ${v.stopTotal}` : ''}`));
       if (v.location) cardBox.append(localBtn(v.location, 'link mono', 'wt|showStop', 'Show this code in the editor', () => postWt('showStop')));
       if (v.from) cardBox.append(el('div', 'small dim', v.from));
-      if (v.explanation && !v.offer) cardBox.append(w.status === 'waiting' ? el('div', 'by', v.explanation) : prose(v.explanation));
+      if (v.story) cardBox.append(el('div', 'small', v.explanation));
+      else if (v.explanation && !v.offer) cardBox.append(w.status === 'waiting' ? el('div', 'by', v.explanation) : prose(v.explanation));
       if (w.status === 'waiting' && !v.sections) cardBox.append(skeleton('Waiting for the explanation'));
       if (v.what && v.what.text) cardBox.append(el('div', 'small', `What: ${v.what.text}`));
       if (v.need && v.need.text) cardBox.append(el('div', 'small dim', `Why needed (${v.need.basis}): ${v.need.text}`));
       if (v.choice && v.choice.text) cardBox.append(el('div', 'small dim', `Why this way (${v.choice.basis}): ${v.choice.text}`));
       if (v.recap) cardBox.append(el('div', 'ex-status small', `Recap: ${v.recap}`));
+      if (v.story) {
+        const bar = el('div', 'bar');
+        bar.append(
+          localBtn('Open the story', 'main', 'wt|showStory', 'Go to the story where you left it', () => postWt('showStory')),
+          localBtn('Finish', 'line', 'wt|finish', 'Close the story and return to review', () => postWt('resumeReview', { end: true })),
+        );
+        cardBox.append(bar);
+      }
+      if (v.pins?.length) {
+        const list = el('div', 'ex-reads');
+        v.pins.forEach((label, i) => list.append(localBtn(label, 'link mono', `wt|pin|${i}`, 'Read this code in the file, with what the story said about it', () => postWt('openPin', { index: i }))));
+        cardBox.append(details('wt|pins', `Pinned code (${v.pins.length})`, list));
+      }
+      if (v.resultsRead?.length) cardBox.append(details('wt|resultsRead', `Results read (${v.resultsRead.length})`, ...v.resultsRead.map(name => el('div', 'small mono', name))));
+      if (v.resultsNotRead?.length) cardBox.append(details('wt|resultsNotRead', `Not read (${v.resultsNotRead.length})`, ...v.resultsNotRead.map(line => el('div', 'small', line))));
       if (v.location) {
         const snav = el('div', 'bar');
         if (v.stopIndex > 0) snav.append(localBtn('Previous stop', 'line', 'wt|prevStop', 'Previous explanation stop', () => postWt('answerStep', { delta: -1 })));
         if (v.stopIndex + 1 < v.stopTotal) snav.append(localBtn('Next stop', 'main', 'wt|nextStop', 'Next explanation stop', () => postWt('answerStep', { delta: 1 })));
-        snav.append(localBtn(v.stopIndex + 1 === v.stopTotal ? 'Finish' : 'End tour', 'line', 'wt|finish', 'End walkthrough and return to review', () => postWt('resumeReview')));
+        snav.append(localBtn(v.stopIndex + 1 === v.stopTotal ? 'Finish' : 'End tour', 'line', 'wt|finish', 'End walkthrough and return to review', () => postWt('resumeReview', { end: true })));
         cardBox.append(snav);
       }
       if (v.filesRead?.length) {
@@ -1340,10 +1372,25 @@ function client() {
       const current = ui.last?.card || ui.last?.preview;
       const idea = (text, key, fn) => ideas.append(trail(localBtn(text, 'idea', `wt|${key}`, '', fn), 'next'));
       if (current) idea(`Explain ${current.symbol || current.label}`, 'current', () => postAsk({ cid: current.cid, question: 'Walk me through this change with an example.' }));
+      if (ui.format === 'story' && w?.attachments?.length > 1) idea('What changed between these runs, and why?', 'runs', () => { inp.value = ui.askDraft = 'What changed between these runs, and why?'; submit(); });
       for (const question of [current ? 'What else do these changes affect?' : '', 'Where does the application start?', 'How are errors handled?'].filter(Boolean)) {
         idea(question, question, () => { inp.value = ui.askDraft = question; submit(); });
       }
       box.append(ideas);
+    }
+
+    if (w?.saved?.length) {
+      const list = el('div', 'ex-saved');
+      for (const s of w.saved) {
+        const row = el('div', 'ex-story');
+        row.append(
+          localBtn(s.title, 'link', `wt|saved|${s.id}`, `Open this story again. You asked: ${s.question}`, () => postWt('openSaved', { id: s.id })),
+          el('span', 'small dim', fmtTime(s.made)),
+          localBtn('Delete', 'link small', `wt|unsave|${s.id}`, `Delete the story ${s.title}`, () => postWt('deleteSaved', { id: s.id })),
+        );
+        list.append(row);
+      }
+      box.append(details('wt|saved', `Saved stories (${w.saved.length})`, list));
     }
 
     const settings = el('div', 'bar');
@@ -1363,6 +1410,73 @@ function client() {
       numInput.focus({ preventScroll: true });
       if (sel && sel[0] !== null && numInput.setSelectionRange) numInput.setSelectionRange(sel[0], sel[1]);
     }
+  }
+
+  function voiceCard(v, checkRow, field) {
+    const d = ui.aiDrafts.voice || (ui.aiDrafts.voice = { apiKey: '' });
+    if (!d.touched) Object.assign(d, { engine: v.engine, localVoice: v.localVoice, model: v.model, voice: v.voice });
+    const set = (k, value) => { d.touched = true; d[k] = value; };
+    const pick = (label, key, value, options, onPick) => {
+      const wrap = el('label', 'ai-field'), box = el('select', '');
+      wrap.append(el('span', 'small dim', label), box);
+      box.dataset.key = key;
+      for (const [id, text] of options) { const o = el('option', '', text); o.value = id; o.selected = id === value; box.append(o); }
+      box.value = value;
+      box.onchange = () => onPick(box.value);
+      return wrap;
+    };
+
+    const card = el('section', `ai-card ai-voice${v.enabled ? ' on' : ''}`);
+    card.setAttribute('aria-label', 'Walkthrough voice');
+    const form = el('div', 'ai-form');
+    form.append(
+      checkRow('ai|voice|enabled', 'Read walkthroughs aloud', v.enabled, on => postAi('setVoice', { name: 'enabled', on })),
+      checkRow('ai|voice|autoplay', 'Go to the next stop when one has been read', v.autoplay, on => postAi('setVoice', { name: 'autoplay', on }), !v.enabled),
+      pick('Speed', 'ai|voice|speed', String(v.speed), [...new Set([...v.speeds, v.speed])].sort((a, b) => a - b).map(x => [String(x), `${x}x`]), x => postAi('setVoiceSpeed', { speed: Number(x) })),
+      pick('Voice from', 'ai|voice|engine', d.engine, [['local', 'This computer (private)'], ['openrouter', 'OpenRouter (online)']], x => { set('engine', x); d.error = ''; renderAi(); }),
+    );
+    if (d.engine === 'openrouter') {
+      form.append(
+        el('p', 'small dim', 'Each stop\u2019s explanation is sent to OpenRouter, with known secrets removed.'),
+        field(v.hasKey ? 'OpenRouter API key (saved in SecretStorage)' : 'OpenRouter API key (stored in SecretStorage)', 'ai|voice|key', d.apiKey, v.hasKey ? 'Leave blank to keep saved key' : 'sk-or-\u2026', x => { set('apiKey', x); }, 'password'),
+      );
+      if (!v.models && !ui.voiceModelsAsked) { ui.voiceModelsAsked = true; postAi('loadVoiceModels'); }
+      const model = (v.models || []).find(m => m.id === d.model);
+      if (v.models?.length) {
+        const ids = v.models.map(m => [m.id, m.id]);
+        if (!model) ids.unshift([d.model, d.model ? `${d.model} (not listed)` : 'Choose a model']);
+        // Each model has voices of its own, so a new model starts with its first one.
+        form.append(pick('Model', 'ai|voice|model', d.model, ids, x => { set('model', x); set('voice', v.models.find(m => m.id === x)?.voices[0] || ''); renderAi(); }));
+      } else form.append(field('Model', 'ai|voice|model', d.model, 'Blank uses the default', x => set('model', x)));
+      if (model?.voices.length) {
+        const names = model.voices.map(x => [x, x]);
+        if (!model.voices.includes(d.voice)) names.unshift([d.voice, d.voice ? `${d.voice} (not a voice of this model)` : 'Choose a voice']);
+        form.append(pick('Voice', 'ai|voice|voice', d.voice, names, x => set('voice', x)));
+      } else form.append(field('Voice name (some models need none)', 'ai|voice|voice', d.voice, '', x => set('voice', x)));
+    } else if (v.localVoices?.length) {
+      const names = v.localVoices.map(x => [x.name, `${x.name} \u00b7 ${x.lang}`]);
+      if (d.localVoice && !v.localVoices.some(x => x.name === d.localVoice)) names.unshift([d.localVoice, `${d.localVoice} (not installed)`]);
+      form.append(pick('Voice', 'ai|voice|local', d.localVoice, [['', 'System default'], ...names], x => set('localVoice', x)));
+    } else form.append(field('Voice name (optional)', 'ai|voice|local', d.localVoice, 'System default', x => set('localVoice', x)));
+
+    if (d.error) { const e = el('div', 'small ai-test no', d.error); e.setAttribute('role', 'alert'); form.append(e); }
+    const send = action => () => {
+      if (d.engine === 'openrouter' && !v.hasKey && !d.apiKey.trim()) { d.error = 'Enter an OpenRouter API key first.'; renderAi(); return; }
+      const payload = { engine: d.engine, localVoice: d.localVoice, model: d.model, voice: d.voice, apiKey: d.apiKey };
+      Object.assign(d, { apiKey: '', touched: false, error: '' });
+      postAi(action, payload);
+    };
+    const bar = el('div', 'bar');
+    bar.append(
+      localBtn('Save', 'main small', 'ai|voice|save', 'Save voice settings', send('saveVoice')),
+      v.playing
+        ? localBtn('Stop', 'line small', 'ai|voice|play', 'Stop the sample', () => postAi('stopVoice'))
+        : localBtn('Save and play sample', 'line small', 'ai|voice|play', 'Save these settings and hear one sentence', send('playVoice')),
+    );
+    if (v.hasKey && d.engine === 'openrouter') bar.append(localBtn('Clear key', 'line small', 'ai|voice|clearKey', 'Remove the saved OpenRouter key and use this computer\u2019s voice', () => { d.touched = false; postAi('clearVoiceKey'); }));
+    form.append(bar);
+    card.append(el('strong', '', 'Walkthrough voice'), form);
+    return card;
   }
 
   function renderAi() {
@@ -1442,6 +1556,21 @@ function client() {
     );
     box.append(why);
 
+    const field = (label, key, value, placeholder, onInput, type = 'text') => {
+      const wrap = el('label', 'ai-field');
+      wrap.append(el('span', 'small dim', label));
+      const inp = el('input', '');
+      inp.type = type;
+      inp.value = value;
+      inp.placeholder = placeholder || '';
+      inp.dataset.key = key;
+      inp.oninput = () => onInput(inp.value);
+      wrap.append(inp);
+      return wrap;
+    };
+
+    if (s.voice) box.append(voiceCard(s.voice, checkRow, field));
+
     const list = el('div', 'ai-list');
     const providers = s.providers || [];
     providers.forEach((p, idx) => {
@@ -1487,19 +1616,6 @@ function client() {
       }
 
       const form = el('div', 'ai-form');
-      const field = (label, key, value, placeholder, onInput, type = 'text') => {
-        const wrap = el('label', 'ai-field');
-        wrap.append(el('span', 'small dim', label));
-        const inp = el('input', '');
-        inp.type = type;
-        inp.value = value;
-        inp.placeholder = placeholder || '';
-        inp.dataset.key = key;
-        inp.oninput = () => onInput(inp.value);
-        wrap.append(inp);
-        return wrap;
-      };
-
       if (p.kind === 'http') {
         const d = ui.aiDrafts.openai || (ui.aiDrafts.openai = { endpoint: p.endpoint || '', model: p.model || '', apiKey: '', authorizeWorkspace: !!p.authorized });
         if (!d.touched) { d.endpoint = p.endpoint || ''; d.model = p.model || ''; d.authorizeWorkspace = !!p.authorized; }
@@ -1566,7 +1682,7 @@ function client() {
 
     aiEl.append(box);
     if (prevKey) {
-      const again = [...document.querySelectorAll('button'), ...document.querySelectorAll('input')].find(n => n.dataset && n.dataset.key === prevKey);
+      const again = [...document.querySelectorAll('button'), ...document.querySelectorAll('input'), ...document.querySelectorAll('select')].find(n => n.dataset && n.dataset.key === prevKey);
       if (again) {
         again.focus({ preventScroll: true });
         if (sel && again.setSelectionRange) again.setSelectionRange(sel[0], sel[1]);
@@ -1607,7 +1723,7 @@ function client() {
     } else {
       requestExplanation();
       exploreEl.replaceChildren();
-      ui.askDraft = ''; ui.numDraft = '';
+      if (!d.presentation && !d.view) ui.askDraft = ui.numDraft = ''; // the walkthrough ended; the host keeps the drafts of one that is only out of sight
     }
   }
   function draw(s) {
@@ -1939,6 +2055,7 @@ function client() {
     document.addEventListener('keydown', e => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const tag = e.target && e.target.tagName;
+      if (tag === 'SELECT') return; // letters jump through its list
       if (e.repeat) { // a held key acts once; on a focused Accept, a held Enter would go on to accept the next change unread
         if (e.key === 'Enter' && tag === 'BUTTON') e.preventDefault();
         return;

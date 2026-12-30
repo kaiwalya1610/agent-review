@@ -30,13 +30,27 @@ const {
 const { buildExplainPrompt, contextAround } = require('./explain/prompt');
 const { describeChange, countLines, validateExampleImport, copyExampleJson } = require('./walkthrough/blocks');
 const { sourceStops, matchesSource } = require('./walkthrough/stops');
-const { askProject, pinFirst, SKIP_DIRS } = require('./walkthrough/project');
+const { askProject, pinFirst, readLines, SKIP_DIRS } = require('./walkthrough/project');
 const { PlaybackController } = require('./walkthrough/playback');
-const { discoverCandidates, buildWalkthroughRequest, buildScopePreview, generateWalkthrough, validateEndpointUrl, attachReason } = require('./walkthrough/agent');
+const { discoverCandidates, redactText, buildWalkthroughRequest, buildScopePreview, generateWalkthrough, validateEndpointUrl, attachReason } = require('./walkthrough/agent');
 const { WalkthroughSession } = require('./walkthrough/session');
+const voice = require('./walkthrough/voice');
+const { createStory } = require('./story/session');
+const { writer, readScript, readScriptOrRequest } = require('./story/prompts');
+const { readResults, profileFor, mentionedFiles } = require('./story/data');
+const { createSpeech } = require('./story/voice');
+const { openPanel } = require('./story/panel');
+const { locate } = require('./story/pins');
+const { createShelf, ID: STORY_ID } = require('./story/saved');
 const { captureHunkTarget, captureSelectionTarget, captureFeatureTarget, createLedger, isWithinRoot, canonicalRoot } = require('./walkthrough/evidence');
 
 const SCHEME = 'agent-review';
+const PIN_ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M8 10 V15" stroke="#8a6a00" stroke-width="1.6"/><path d="M5.5 1.5 H10.5 L9.8 6 L12.5 9.5 H3.5 L6.2 6 Z" fill="#ffc400" stroke="#8a6a00"/></svg>';
+const VOICE_KEY = 'agentReview.voice.openRouterKey';
+const VOICE_SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
+const STORY_CONTEXT_LINES = 60;
+const STORY_RESULT_BYTES = 20_000;
+const STORY_MAP_BYTES = 24_000; // smaller than a walkthrough's, because the results travel too
 const { Uri, Range } = vscode;
 const noBom = s => s.replace(/^\uFEFF/, '');
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
@@ -56,9 +70,9 @@ const headline = s => noIcons(s).replace(/\s+/g, ' ').slice(0, 60);
 // and the zero-width space stops anything that could still open a tag, an autolink (also a bare URL) or an entity.
 const inert = s => noIcons(s).replace(/[<&]|:(?=\/\/)|www\./gi, '$&\u200b');
 const svgGutter = color => {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="6" height="16"><rect x="1" y="0" width="3" height="16" rx="1" fill="${color}"/></svg>`;
-  return Uri.parse(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
+  return svgUri(`<svg xmlns="http://www.w3.org/2000/svg" width="6" height="16"><rect x="1" y="0" width="3" height="16" rx="1" fill="${color}"/></svg>`);
 };
+const svgUri = svg => Uri.parse(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
 
 class Review {
   constructor(context) {
@@ -96,6 +110,10 @@ class Review {
     this.importDraft = null;
     this.draftRequest = null;
     this.activeTour = null;
+    this.story = null; // the last story told, kept until the next question so that its tab can be opened again
+    this.storyTab = null;
+    this.voice = voice;
+    this.voiceModels = null; // OpenRouter's speech models, fetched when the reader opens that choice
     this.genAbort = null;
     this.explanations = new Map();
     this.picks = new WeakMap(); // cached answer -> (question index -> ever answered right)
@@ -139,6 +157,17 @@ class Review {
       gutterIconPath: svgGutter('#d29922'),
       gutterIconSize: 'contain',
     });
+    // Lines a story explained, looking like a tour stop with a pin in the margin.
+    this.pinMark = vscode.window.createTextEditorDecorationType({
+      isWholeLine: true,
+      backgroundColor: 'rgba(255, 196, 0, 0.14)',
+      borderStyle: 'solid',
+      borderWidth: '0 0 0 3px',
+      borderColor: 'rgba(255, 176, 0, 0.95)',
+      overviewRulerColor: 'rgba(255, 176, 0, 0.95)',
+    });
+    this.pinHead = vscode.window.createTextEditorDecorationType({ gutterIconPath: svgUri(PIN_ICON), gutterIconSize: 'contain' });
+    this.pinned = new Map(); // pin of the open story -> { uri, thread }
     // The change under the cursor: a coloured edge plus Accept / Reject pills.
     this.spots = new Map(); // document uri -> [{ range, md, removedNote }]
     this.focused = vscode.window.createTextEditorDecorationType({
@@ -989,6 +1018,7 @@ class Review {
     editor.setDecorations(this.removed, rem);
     editor.setDecorations(this.risky, warn);
     this.decorateFocus(editor);
+    this.paintPins(editor);
   }
   // Hover with real, clickable, coloured buttons for one change.
   hunkHover(uri, h, hRisks, key = hunkKey(h, [h]), own = this.changesIn(uri)) {
@@ -2090,18 +2120,28 @@ class Review {
     this.sidebar.postWalkthrough(proj);
     return proj;
   }
-  async resumeReview() {
-    this.clearTour();
-    this.searchId = null;
-    if (this.genAbort || this.wt.view?.location) {
+  // Going to another pane is not ending: the question, a request in flight and the stop reached wait for the reader.
+  leaveExplore() {
+    this.hideTour();
+    this.paneMode = 'inbox';
+    this.wt.setMode('inbox');
+  }
+  async returnToExplore() {
+    this.enterExplore();
+    if (this.activeTour) await this.openTour();
+  }
+  async resumeReview({ end = false } = {}) {
+    if (end) {
+      this.clearTour();
+      this.closeStory();
+      this.searchId = null;
       this.genAbort?.abort();
       this.genAbort = null;
-      this.wt.end();
       this.draftRequest = null;
+      this.wt.end();
     }
-    this.paneMode = 'inbox';
     const origin = this.wt.origin;
-    this.wt.setMode('inbox');
+    this.leaveExplore();
     await this.flushAll();
     await this.refresh();
     if (!origin) { this.sidebar.postWalkthrough(this.wt.project()); return this.sidebar.update(); }
@@ -2309,7 +2349,20 @@ class Review {
       chain: cfg.chain,
       defaultLabel: activeDefaultLabel(cfg),
       providers,
-
+      voice: {
+        enabled: this.cfg('voice.enabled', false),
+        autoplay: this.cfg('voice.autoplay', false),
+        engine: this.cfg('voice.engine', 'local'),
+        localVoice: this.cfg('voice.localVoice', ''),
+        localVoices: await voice.localVoices(),
+        model: this.cfg('voice.openRouterModel', ''),
+        voice: this.cfg('voice.openRouterVoice', ''),
+        models: this.voiceModels,
+        hasKey: !!await this.voiceKey(),
+        speed: this.voiceSpeed(),
+        speeds: VOICE_SPEEDS,
+        playing: !!this.voiceSample,
+      },
       notice: this.aiNotice || '',
       workspaceName,
     };
@@ -2366,6 +2419,33 @@ class Review {
         await vscode.workspace.getConfiguration('agentReview').update('explain.automatic', !!msg.enabled, vscode.ConfigurationTarget.Global);
         if (!msg.enabled) this.cancelExplanation();
         this.sidebar.update();
+        return this.postAiState();
+      case 'setVoice':
+        if (msg.name !== 'enabled' && msg.name !== 'autoplay') return;
+        await vscode.workspace.getConfiguration('agentReview').update(`voice.${msg.name}`, !!msg.on, vscode.ConfigurationTarget.Global);
+        return this.postAiState();
+      case 'setVoiceSpeed':
+        if (!VOICE_SPEEDS.includes(msg.speed)) return;
+        await vscode.workspace.getConfiguration('agentReview').update('voice.speed', msg.speed, vscode.ConfigurationTarget.Global);
+        return this.postAiState();
+      case 'saveVoice':
+        await this.saveVoice(msg);
+        return this.postAiState();
+      case 'playVoice':
+        if (await this.saveVoice(msg)) return this.playVoiceSample();
+        return this.postAiState();
+      case 'loadVoiceModels':
+        // Without the list, the model and voice are typed in.
+        this.voiceModels = await this.voice.openRouterModels().catch(err => { this.log(`Voice models: ${err.message}`); return []; });
+        return this.postAiState();
+      case 'stopVoice':
+        this.voiceSample = null;
+        this.voice.stop();
+        return this.postAiState();
+      case 'clearVoiceKey':
+        await this.context.secrets.delete(VOICE_KEY);
+        await vscode.workspace.getConfiguration('agentReview').update('voice.engine', undefined, vscode.ConfigurationTarget.Global);
+        this.aiNotice = 'OpenRouter voice key removed. The local voice reads your walkthroughs.';
         return this.postAiState();
       case 'setFontSize':
         await this.setFontSize(msg.fontSize);
@@ -2457,7 +2537,7 @@ class Review {
           if (!msg.keepEnabled) cfg.providers.openai.enabled = false;
         }
         await this.persistProviderConfig(cfg);
-        if (this.draftRequest && this.draftRequest.request) {
+        if (this.draftRequest?.request && this.wt.view?.scopePreview) { // only the preview names the destination; an answer being written keeps its view
           this.draftRequest.preview = buildScopePreview({ endpoint, model, request: this.draftRequest.request, stats: this.draftRequest.stats });
           this.wt.view = { ...(this.wt.view || {}), scopePreview: this.draftRequest.preview };
           this.wt.bumpRevision();
@@ -2569,15 +2649,17 @@ class Review {
     }, immediate ? 0 : 550);
   }
   async answerQuestion(draft) {
-    const cfg = this.explanationConfig(), question = draft.request.question, preview = draft.scope === 'project' ? undefined : draft.preview; // the sent-once buttons cannot send what the rounds build
+    const cfg = this.explanationConfig(), question = draft.request.question, told = draft.format === 'story', preview = this.sendablePreview(draft);
     const view = this.wt.view = { title: question, question, explanation: draft.scope === 'project' ? 'Looking at the file list' : 'Tracing the code…' };
     this.wt.status = 'waiting';
     this.wt.bumpRevision();
     this.sidebar.postWalkthrough(this.wt.project());
     const ac = this.genAbort = new AbortController();
-    const result = draft.scope === 'project' ? await this.askProjectScope(draft, cfg, ac, view) : await explain(vscode, this.context, cfg, draft.request, ac.signal, true, { deep: true });
-    if (!result || ac.signal.aborted || this.wt.view !== view || this.draftRequest !== draft) return;
+    const result = told ? await this.writeStory(draft, cfg, ac, view) : draft.scope === 'project' ? await this.askProjectScope(draft, cfg, ac, view) : await explain(vscode, this.context, cfg, draft.request, ac.signal, true, { deep: true });
+    if (!result || ac.signal.aborted || (!told && this.wt.view !== view) || this.draftRequest !== draft) return; // a story outlives an edit made while it was written
     this.genAbort = null;
+    if (told && result.status === 'ready') return this.tellStory(result);
+    if (told) this.storyFailed(result);
     if (draft.cid && !this.byCid.has(draft.cid)) {
       this.wt.status = 'stale';
       this.wt.view = { title: 'Change updated', question, explanation: 'Return to review and ask about the latest change.' };
@@ -2586,7 +2668,7 @@ class Review {
     } else if (result.status === 'offer') {
       const { label } = result.provider;
       this.wt.status = 'preview';
-      this.wt.view = { title: 'Scope preview', question, offer: result.provider, available: result.available, explanation: `${label} can answer this. Approve once to send ${draft.scope === 'project' ? 'your question, a list of file names and the code it picks' : 'the changed code'}, with known secrets removed, to ${label} on this machine.`, scopePreview: preview, configured: cfg.configured };
+      this.wt.view = { title: 'Scope preview', question, offer: result.provider, available: result.available, explanation: `${label} can answer this. Approve once to send ${draft.scope === 'project' ? 'your question, a list of file names and the code it picks' : told ? 'the code and the lines around it' : 'the changed code'}${draft.results.length ? ', and a summary with a few sample rows of your result files' : ''}, with known secrets removed, to ${label} on this machine.`, scopePreview: preview, configured: cfg.configured };
     } else {
       this.wt.status = 'preview';
       this.wt.view = { title: 'Scope preview', question, explanation: result.message, scopePreview: preview, configured: cfg.configured };
@@ -2594,9 +2676,13 @@ class Review {
     this.wt.bumpRevision();
     this.sidebar.postWalkthrough(this.wt.project());
   }
+  // The sent-once buttons send one packet, which is not what a story or the project rounds are made of.
+  sendablePreview(draft) {
+    return draft.scope === 'project' || draft.format === 'story' ? undefined : draft.preview;
+  }
   // Whole-project scope: the rounds of project.js, with this window's files and the same provider chain.
-  askProjectScope(draft, cfg, ac, view) {
-    const current = () => !ac.signal.aborted && this.wt.view === view && this.draftRequest === draft;
+  askProjectScope(draft, cfg, ac, view, writer) {
+    const current = () => !ac.signal.aborted && (writer || this.wt.view === view) && this.draftRequest === draft;
     const sources = [...this.folders].map(([root, f]) => ({
       root,
       git: f.tracker.isRepo ? args => f.tracker.git(args) : null,
@@ -2608,9 +2694,282 @@ class Review {
       view.explanation = text;
       this.wt.bumpRevision();
       this.sidebar.postWalkthrough(this.wt.project());
+      if (writer) this.storyTab?.send({ type: 'status', text });
     };
     const ask = ({ request, round, pin, timeoutMs }) => explain(vscode, this.context, pinFirst(cfg, pin), request, ac.signal, true, { deep: true, round, timeoutMs });
-    return askProject({ draft, sources, ask, current, progress });
+    return askProject({ draft, sources, ask, current, progress, writer });
+  }
+  // ---- Stories: the same question, consent and providers as an answer, told in a tab of its own ----
+  openStoryTab() {
+    if (this.storyTab) { this.storyTab.fresh(); return this.storyTab.reveal(); }
+    const tab = this.storyTab = openPanel(vscode, {
+      on: m => this.onStory(m).catch(e => this.fail(e)),
+      closed: () => { if (this.storyTab === tab) this.storyTab = null; },
+    });
+  }
+  newStory(question, id) {
+    this.endStory();
+    // Each page is its own call, made with the provider that wrote the script, if it is still switched on.
+    const ask = ({ question: q = question, instructions, validate, data, signal, timeoutMs }) => explain(vscode, this.context, pinFirst(this.explanationConfig(), story.provider), { mode: 'feature', question: q, evidence: [] }, signal, true, { deep: true, timeoutMs, round: { instructions, validate, data } });
+    const story = this.story = createStory({ question, ask, send: m => { if (this.story === story) this.storyTab?.send(m); }, log: m => this.log(m), changed: () => {
+      clearTimeout(story.saving);
+      if (story.script) story.saving = setTimeout(() => this.saveStory(story).catch(e => this.log(e)), 500);
+    } });
+    return Object.assign(story, { id, question });
+  }
+  endStory() {
+    const story = this.story;
+    if (!story) return;
+    clearTimeout(story.saving);
+    this.saveStory(story).catch(e => this.log(e));
+    story.end();
+    this.story = null;
+    for (const { thread } of this.pinned.values()) thread?.dispose();
+    this.pinned.clear();
+    this.pinHome = null;
+    for (const e of vscode.window.visibleTextEditors) this.paintPins(e);
+  }
+  // ---- Stories kept on this computer ----
+  get shelf() { return createShelf(path.join(this.storage, 'stories')); }
+  // One write at a time, so an older copy never lands on a newer one.
+  saveStory(story) {
+    if (!story.script || story.dropped) return Promise.resolve();
+    const { id, question, provider, providerId, reads, resultNames, notRead, made = story.made = Date.now() } = story;
+    const copy = story.snapshot(), about = { title: story.script.title, question, made, provider, providerId, label: story.label, reads, resultNames, notRead };
+    const write = (this.storyWrites || Promise.resolve()).then(async () => {
+      if (story.dropped) return;
+      await this.shelf.save(id, about, copy);
+      if (!this.wt.saved.some(s => s.id === id)) { await this.listSaved(); this.redrawAsk(); }
+    });
+    this.storyWrites = write.catch(() => {}); // the caller reports it; the next save, open or delete goes on
+    return write;
+  }
+  async listSaved() { this.wt.saved = await this.shelf.list(); }
+  redrawAsk() {
+    this.wt.bumpRevision();
+    if (this.inExplore()) this.sidebar.postWalkthrough(this.wt.project());
+  }
+  async openSaved(id) {
+    if (this.story?.id === id && this.story.script) return this.showStory();
+    if (!STORY_ID.test(id)) return;
+    await this.storyWrites;
+    const { about, story: kept } = await this.shelf.load(id);
+    this.enterExplore({ fresh: true });
+    this.closeStory();
+    const story = this.newStory(about.question, id);
+    story.restore(kept);
+    Object.assign(story, { made: about.made, provider: about.provider, providerId: about.providerId, label: about.label, reads: about.reads, resultNames: about.resultNames, notRead: about.notRead });
+    await this.tellStory({ provider: about.label, providerId: about.providerId });
+    for (const pin of story.pins) await this.placePin(story, pin);
+  }
+  async deleteSaved(id) {
+    const kept = this.wt.saved.find(s => s.id === id);
+    if (!kept || await vscode.window.showWarningMessage(`Delete the story “${kept.title}”?`, { modal: true, detail: 'It cannot be brought back. Your code is not touched.' }, 'Delete') !== 'Delete') return;
+    if (this.story?.id === id) this.story.dropped = true; // open now: it can be read to the end, but is not saved again
+    await this.storyWrites;
+    await this.shelf.remove(id);
+    await this.listSaved();
+    this.redrawAsk();
+  }
+  // ---- Pins: the lines a story shows, marked in the real file as well ----
+  pinSource(pin) {
+    const e = this.story.source(pin.ref), file = path.join(e.root, e.rel);
+    if (![...this.folders.keys()].some(r => canonicalRoot(r) === canonicalRoot(e.root)) || !isWithinRoot(e.root, file)) return null;
+    return { uri: e.side === 'old' ? this.baseUri(Uri.file(file)) : Uri.file(file), old: e.side === 'old', lines: e.text.split('\n').slice(pin.start - e.startLine, pin.end - e.startLine + 1), label: `${e.rel}:${pin.start}${pin.end > pin.start ? `–${pin.end}` : ''}${e.side === 'old' ? ' (before)' : ''}` };
+  }
+  // Puts the pin in the file, or brings its words up to date. Returns the line it is on, or null if the code is no longer there.
+  async placePin(story, pin) {
+    if (this.story !== story) return null;
+    const src = this.pinSource(pin), doc = src && await vscode.workspace.openTextDocument(src.uri).then(d => d, () => null);
+    if (this.story !== story) return null;
+    const line = doc && locate(doc, pin.lines || src.lines, pin.start, !pin.lines), was = this.pinned.get(pin);
+    if (!line) { was?.thread?.dispose(); this.pinned.delete(pin); return null; }
+    // The whole lines as they are now, so a later change to any part of them is noticed.
+    pin.lines ||= redactText(src.lines.map((_, i) => doc.lineAt(line - 1 + i).text).join('\n'), true).text.split('\n');
+    this.pinned.set(pin, { ...src, thread: was?.thread });
+    this.pinWords(pin, line);
+    for (const e of vscode.window.visibleTextEditors) this.paintPins(e);
+    return line;
+  }
+  // The block of words at a pin. line is where its code is now, or null when it changed.
+  pinWords(pin, line) {
+    const at = this.pinned.get(pin), said = pin.says.length;
+    if (!line) { at.thread?.dispose(); at.thread = null; return; }
+    if (at.thread && at.line === line && at.said === said) return;
+    const { scene, beat } = pin.says[0];
+    // Only the fixed link is trusted. What the story said is shown as plain text.
+    const link = new vscode.MarkdownString(`[$(play) Hear this part](command:agentReview.hearPin?${encodeURIComponent(JSON.stringify([scene, beat]))})`, true);
+    link.isTrusted = { enabledCommands: ['agentReview.hearPin'] };
+    const comments = [
+      { body: pin.says.map(s => s.say).join('\n\n'), mode: vscode.CommentMode.Preview, author: { name: pin.title } },
+      { body: link, mode: vscode.CommentMode.Preview, author: { name: 'Story' } },
+    ];
+    const range = new Range(line - 1, 0, line + pin.lines.length - 2, 0);
+    if (at.thread) Object.assign(at.thread, { range, comments });
+    else if (vscode.comments) {
+      at.thread = this.comments().createCommentThread(at.uri, range, comments);
+      Object.assign(at.thread, { label: 'Pinned by the story', canReply: false, collapsibleState: vscode.CommentThreadCollapsibleState.Collapsed });
+    }
+    Object.assign(at, { line, said });
+  }
+  paintPins(editor) {
+    const doc = editor.document, at = doc.uri.toString(), marks = [], heads = [];
+    for (const [pin, { uri }] of this.pinned) {
+      if (uri.toString() !== at) continue;
+      const line = locate(doc, pin.lines, pin.start);
+      this.pinWords(pin, line);
+      if (!line) continue;
+      marks.push(new Range(line - 1, 0, line + pin.lines.length - 2, 0));
+      heads.push(new Range(line - 1, 0, line - 1, 0));
+    }
+    editor.setDecorations(this.pinMark, marks);
+    editor.setDecorations(this.pinHead, heads);
+  }
+  // The story reached these lines. A file it is already open in moves along; nothing is opened over what the reader has.
+  async pinCode(story, m) {
+    const pins = story.pin(m.scene, m.beat, m.cards), known = this.wt.view?.pins?.length;
+    const placed = [];
+    story.showing = m;
+    for (const pin of pins) if (await this.placePin(story, pin)) placed.push(pin);
+    if (this.story !== story || story.showing !== m) return; // the story has moved on
+    story.pinNow = placed[0];
+    this.storyTab?.send({ type: 'pin', scene: m.scene, beat: m.beat, label: placed.length ? this.pinned.get(placed[0]).label.split('/').at(-1) : '' });
+    if (!placed.length) return;
+    if (this.wt.view?.story) { this.wt.view.pins = this.pinLabels(); if (this.wt.view.pins.length !== known) this.redrawAsk(); }
+    const { uri } = this.pinned.get(placed[0]), open = vscode.window.visibleTextEditors.some(e => e.document.uri.toString() === uri.toString());
+    if (open || this.pinGroup()) return this.openPin(placed[0], true);
+  }
+  pinLabels() { return this.story.pins.map(p => this.pinSource(p)?.label || p.title); }
+  // The group a pin was opened in, while it still shows that file.
+  pinGroup() {
+    const home = this.pinHome, shows = t => t && [t.input?.uri, t.input?.modified, t.input?.original].some(u => u?.toString() === home.uri);
+    return home && vscode.window.tabGroups.all.find(g => g.viewColumn === home.column && g.viewColumn !== this.storyTab?.column && shows(g.activeTab));
+  }
+  // Opens the real file at the pin, with the inline diff if the change is still waiting. following: the story keeps the keyboard.
+  async openPin(pin, following = false) {
+    const story = this.story, line = pin && await this.placePin(story, pin);
+    if (!pin || this.story !== story) return;
+    if (!line) return vscode.window.setStatusBarMessage('Vetted: that code has changed since the story was told', 5000);
+    const { uri, old, thread } = this.pinned.get(pin), key = uri.toString(), at = new Range(line - 1, 0, line - 1, 0), told = this.storyTab?.column;
+    const shown = () => vscode.window.visibleTextEditors.find(e => e.document.uri.toString() === key);
+    if (!following || !shown()) {
+      const beside = this.pinGroup() || (told && vscode.window.tabGroups.all.find(g => g.viewColumn !== told));
+      const viewColumn = beside ? beside.viewColumn : told ? vscode.ViewColumn.Beside : vscode.ViewColumn.Active, how = { viewColumn, preserveFocus: following, preview: true, selection: at };
+      if (old) await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(uri), how);
+      else await this.open(uri, at, how);
+      if (this.story !== story) return;
+      const group = vscode.window.tabGroups.all.find(g => g.viewColumn !== this.storyTab?.column && [g.activeTab?.input?.uri, g.activeTab?.input?.modified, g.activeTab?.input?.original].some(u => u?.toString() === key));
+      this.pinHome = group && { column: group.viewColumn, uri: key };
+    }
+    for (const p of this.pinned.values()) if (p.thread) p.thread.collapsibleState = vscode.CommentThreadCollapsibleState[p.thread === thread ? 'Expanded' : 'Collapsed'];
+    const editor = shown();
+    if (editor) { this.paintPins(editor); editor.revealRange(at, vscode.TextEditorRevealType.InCenter); }
+  }
+  hearPin(scene, beat) {
+    if (!this.story?.script) return;
+    if (!this.storyTab) this.story.at(scene, beat);
+    this.showStory();
+    this.storyTab.send({ type: 'play', scene, beat });
+  }
+  async writeStory(draft, cfg, ac, view) {
+    const { question } = draft.request, story = this.newStory(question, crypto.randomUUID());
+    ac.signal.addEventListener('abort', () => {
+      if (this.story === story) this.storyTab?.send({ type: 'failed', text: 'You went on to something else before it was written.', final: true });
+      story.end();
+    });
+    if (cfg.chain?.length) this.openStoryTab(); // with no provider switched on yet, the answer to this is a request to approve one
+    this.storyTab?.send({ type: 'status', question, text: draft.results.length ? 'Reading your results' : 'Reading the code' });
+    const results = draft.results.length ? await readResults(draft.results) : null;
+    const notRead = (results?.skipped || []).map(s => `${s.name}: ${s.why}`);
+    if (results && !results.datasets.length && !draft.request.evidence.length && draft.scope !== 'project') return { status: 'error', message: `None of the results could be read. ${notRead.slice(0, 3).join('. ')}` };
+    const data = results ? { results: profileFor(results, STORY_RESULT_BYTES), ...(notRead.length ? { resultsNotRead: notRead.slice(0, 12) } : {}) } : {};
+    const res = await story.begin({
+      write: (signal, onText) => {
+        if (draft.scope === 'project') return this.askProjectScope(draft, cfg, ac, view, { onText, instructions: writer, reply: again => (again ? readScriptOrRequest : readScript), data, mapBytes: STORY_MAP_BYTES, timeoutMs: 300_000, progress: 'Working out how to tell it. This can take a minute.' });
+        this.storyTab?.send({ type: 'status', text: 'Working out how to tell it. This can take a minute.' });
+        return explain(vscode, this.context, cfg, draft.request, signal, true, { deep: true, timeoutMs: 300_000, round: { instructions: writer(false), validate: readScript, data, onText } });
+      },
+      // Only code that was really sent, as it is in the files.
+      material: () => { const sent = new Set(draft.request.evidence.map(e => e.id)); return { results, evidence: draft.ledger.all().filter(e => e.kind === 'source' && sent.has(e.id)) }; },
+    });
+    if (res?.status === 'ready') Object.assign(story, { provider: res.providerId, providerId: res.providerId, label: res.provider, reads: res.reads, opened: !!cfg.chain?.length, resultNames: results?.datasets.map(d => d.name), notRead });
+    return res;
+  }
+  async tellStory({ provider, providerId, fallbackFrom }) {
+    const story = this.story, { title, ideas } = story.script;
+    this.wt.status = 'ready';
+    this.wt.view = { title, question: story.question, story: true, pins: this.pinLabels(), provider, providerId, fallbackFrom, cid: this.draftRequest?.cid, explanation: 'The story is told in its own tab. Stop it anywhere, circle something, and ask. It is saved, so you can open it again later.', followUps: ideas, filesRead: story.reads?.map(r => r.label), resultsRead: story.resultNames, resultsNotRead: story.notRead };
+    this.wt.bumpRevision();
+    this.sidebar.postWalkthrough(this.wt.project());
+    await this.storyVoice();
+    if (this.story !== story) return;
+    if (!story.opened) this.openStoryTab();
+    this.storyTab?.rename(title);
+    story.show();
+    vscode.window.setStatusBarMessage('Vetted: your story is ready', 5000);
+  }
+  storyFailed({ status, message }) {
+    if (status === 'offer') return this.closeStory();
+    this.storyTab?.send({ type: 'failed', text: message });
+  }
+  // The tab may have been closed; the story is still here.
+  showStory() {
+    if (!this.story?.script) return;
+    if (this.storyTab) return this.storyTab.reveal();
+    this.openStoryTab();
+    this.storyTab.rename(this.story.script.title);
+    this.story.show();
+  }
+  closeStory() {
+    this.endStory();
+    this.storyTab?.dispose();
+  }
+  // A story is read with the same voice, speed and key as a tour.
+  async storyVoice() {
+    const story = this.story;
+    if (!story) return;
+    const on = this.cfg('voice.enabled', false), opts = await this.voiceOptions(text => this.storyTab?.send({ type: 'notice', text }));
+    if (this.story !== story) return;
+    const key = JSON.stringify([on, opts.engine, opts.localVoice, opts.model, opts.voice, opts.apiKey]), same = key === story.voiceKey;
+    story.voiceKey = key;
+    story.setVoice({ on, rate: opts.speed, rates: VOICE_SPEEDS, label: opts.apiKey ? `${opts.model} from OpenRouter` : 'this computer\u2019s voice' }, same ? undefined : on ? this.shelf.voice(story.id, createSpeech(opts), [opts.model, opts.voice], () => !story.dropped) : null);
+  }
+  // What the tab reports. Its pages are drawn by a model, so nothing here trusts a path or a line number from them.
+  async onStory(m) {
+    const story = this.story, conf = vscode.workspace.getConfiguration('agentReview'), text = v => String(v ?? '').slice(0, 600);
+    switch (m?.type) {
+      case 'at': return story?.at(m.scene, m.beat);
+      case 'ask': return story?.ask({ question: text(m.question), circled: m.circled && { words: text(m.circled.words), place: ['x', 'y', 'w', 'h'].map(k => Math.round(m.circled[k])) }, scene: m.scene, beat: m.beat });
+      case 'again': return story?.script && story.show();
+      case 'cancel': return this.genAbort && this.handleWalkthrough({ action: 'cancel' });
+      case 'cancelAsk': return story?.cancelAsk();
+      case 'broke': return story?.broke(m.scene, text(m.error));
+      case 'code': return story?.script && Array.isArray(m.cards) && this.pinCode(story, m);
+      case 'readPin': return this.openPin(story?.pinNow);
+      case 'open': {
+        const e = story?.source(m.ref);
+        if (story?.pinNow?.ref === m.ref) return this.openPin(story.pinNow);
+        return e && this.openSource(e, m.startLine, m.endLine, { viewColumn: vscode.ViewColumn.Beside });
+      }
+      case 'voice': return conf.update('voice.enabled', m.on === true, vscode.ConfigurationTarget.Global);
+      case 'rate': return VOICE_SPEEDS.includes(m.rate) && conf.update('voice.speed', m.rate, vscode.ConfigurationTarget.Global);
+      case 'voiceSettings': return this.openAiPane();
+      case 'retry': return this.draftRequest && this.prepareExplore(...this.draftRequest.asked);
+    }
+  }
+  // Result files the reader attached. They wait in the Ask pane until a story uses them.
+  async addResults(uris) {
+    const picked = uris?.length ? uris : await vscode.window.showOpenDialog({ canSelectFiles: true, canSelectFolders: true, canSelectMany: true, openLabel: 'Add to the story', title: 'Result files or run folders', filters: { Results: ['csv', 'tsv', 'json', 'jsonl', 'ndjson', 'txt', 'log', 'md'] } });
+    if (!picked?.length) return;
+    this.wt.attachments = [...new Set([...this.wt.attachments, ...picked.map(u => u.fsPath)])].slice(0, 12);
+    if (!this.inExplore()) await this.returnToExplore();
+    this.wt.bumpRevision();
+    this.sidebar.postWalkthrough(this.wt.project());
+  }
+  removeResult(index) {
+    this.wt.attachments = this.wt.attachments.filter((_, i) => i !== index);
+    this.wt.bumpRevision();
+    this.sidebar.postWalkthrough(this.wt.project());
   }
   async configureAgent() {
     return this.openAiPane();
@@ -2623,7 +2982,7 @@ class Review {
   async prepareExplore(question, extra = {}) {
     const q = String(question || '').trim().slice(0, 2000);
     if (!q) {
-      this.enterExplore({ mode: 'explore' });
+      await this.returnToExplore();
       return null;
     }
     this.clearTour();
@@ -2631,19 +2990,22 @@ class Review {
     this.player = null;
     this.genAbort?.abort();
     this.genAbort = null;
+    const told = extra.format === 'story', results = told ? [...new Set([...this.wt.attachments, ...mentionedFiles(q, [...this.folders.keys()])])] : [];
+    if (!told) this.closeStory(); // the next story takes over the tab instead
     const search = this.searchId = crypto.randomUUID();
     const ledger = createLedger();
     const targets = [];
     const curTarget = extra.target || this.wt.target;
 
-    if (extra.cid) {
-      const c = await this.resolveChange(extra.cid);
-      if (!c) return;
-      targets.push(changeTarget(c, ledger));
-    } else if (curTarget && curTarget.kind === 'selection' && curTarget.selectedText) {
+    const change = extra.cid && await this.resolveChange(extra.cid);
+    if (extra.cid && !change) return;
+    if (change) targets.push(changeTarget(change, ledger));
+    if (this.searchId !== search) return;
+    this.enterExplore({ mode: extra.cid ? 'change' : 'explore' }); // before the search: the reader may leave while it runs
+    if (!extra.cid && curTarget && curTarget.kind === 'selection' && curTarget.selectedText) {
       const e1 = ledger.issue({ id: 'e1', kind: 'source', root: curTarget.root, rel: curTarget.rel, side: curTarget.side, startLine: curTarget.startLine, endLine: curTarget.endLine, startChar: curTarget.start.character, endChar: curTarget.end.character || null, text: curTarget.selectedText });
       targets.push({ targetId: curTarget.targetId, kind: 'selection', label: curTarget.label, evidenceIds: [e1.id] });
-    } else if (extra.scope !== 'project') {
+    } else if (!extra.cid && extra.scope !== 'project') {
       // Discover relevant files locally from workspace roots.
       const files = [];
       for (const [root, f] of this.folders) {
@@ -2666,20 +3028,23 @@ class Review {
       const cands = discoverCandidates(q, files);
       const picked = cands.slice(0, 5);
       const eIds = [];
-      picked.forEach((cand, i) => {
+      picked.forEach(cand => {
         const src = files.find(f => f.root === cand.root && f.rel === cand.rel);
         if (!src) return;
         const lines = src.text.split(/\r?\n/);
         const s = Math.max(1, (cand.line || 1) - 10);
         const e = Math.min(lines.length, (cand.line || 1) + 25);
         const excerpt = lines.slice(s - 1, e).join('\n');
-        const ev = ledger.issue({ id: `e${i + 1}`, kind: 'source', root: cand.root, rootAlias: cand.rootAlias, rel: cand.rel, side: 'new', startLine: s, endLine: e, text: excerpt });
+        const ev = ledger.issue({ kind: 'source', root: cand.root, rootAlias: cand.rootAlias, rel: cand.rel, side: 'new', startLine: s, endLine: e, text: excerpt });
         eIds.push(ev.id);
       });
       const root0 = (picked[0] && picked[0].root) || [...this.folders.keys()][0] || '';
       const ft = captureFeatureTarget({ root: root0, question: q, trigger: picked[0] ? picked[0].symbol : q });
       targets.push({ targetId: ft.targetId, kind: 'feature', label: q.slice(0, 60), evidenceIds: eIds });
     }
+
+    // Results moved, so the edits waiting for review are the first suspects.
+    if (results.length && !change && curTarget?.kind !== 'selection') for (const c of this.changes.slice(0, 12)) targets.push(changeTarget(c, ledger));
 
     if (this.searchId !== search) return;
     if (extra.reason) attachReason(ledger, { kind: extra.reason.kind || 'requirement', text: extra.reason.text });
@@ -2692,23 +3057,36 @@ class Review {
       this.sidebar.postWalkthrough(this.wt.project());
       return built;
     }
+    // A story starts before the edit, so it also gets the code the edit sits in.
+    const around = told && change && built.request.evidence.length ? await readLines(canonicalRoot(change.root), change.path) : null;
+    if (this.searchId !== search) return;
+    if (around) {
+      const startLine = Math.max(1, change.hunk.newStart - STORY_CONTEXT_LINES), endLine = Math.min(around.length, change.hunk.newEnd + STORY_CONTEXT_LINES);
+      const { id } = ledger.issue({ kind: 'source', root: change.root, rel: change.path, side: 'new', startLine, endLine, text: around.slice(startLine - 1, endLine).join('\n') });
+      const sent = ledger.toPublic().find(e => e.id === id);
+      built.request.evidence.push({ ...sent, text: redactText(sent.text, true).text });
+    }
     const cfg = this.getAgentConfig();
     const explCfg = this.explanationConfig();
     const defaultDest = cfg.configured && explCfg.chain?.[0] === 'openai'
       ? cfg.endpoint
       : (activeDefaultLabel(explCfg) || cfg.endpoint || null);
     const preview = buildScopePreview({ endpoint: defaultDest, model: explCfg.chain?.[0] === 'openai' ? cfg.model : (explCfg.chain?.length ? null : cfg.model || null), request: built.request, stats: built.stats });
-    this.draftRequest = { cid: extra.cid, request: built.request, stats: built.stats, ledger, preview, ...(extra.scope === 'project' ? { scope: 'project' } : {}) };
-    this.enterExplore({ mode: extra.cid ? 'change' : 'explore' });
-    if (extra.ask && (built.request.evidence.length || extra.scope === 'project')) return this.answerQuestion(this.draftRequest);
+    this.draftRequest = { cid: extra.cid, request: built.request, stats: built.stats, ledger, preview, results, asked: [question, extra], ...(told ? { format: 'story' } : {}), ...(extra.scope === 'project' ? { scope: 'project' } : {}) };
+    if (extra.ask && (built.request.evidence.length || results.length || extra.scope === 'project')) return this.answerQuestion(this.draftRequest);
     this.wt.status = 'preview';
-    this.wt.view = { title: 'Scope preview', explanation: built.request.evidence.length ? undefined : 'No matching code found. Try a symbol name or select code in the editor.', scopePreview: preview, configured: cfg.configured };
+    this.wt.view = { title: 'Scope preview', explanation: built.request.evidence.length ? undefined : 'No matching code found. Try a symbol name or select code in the editor.', scopePreview: this.sendablePreview(this.draftRequest), configured: cfg.configured };
     this.wt.bumpRevision();
     this.sidebar.postWalkthrough(this.wt.project());
     return preview;
   }
   clearTour() {
     this.activeTour = null;
+    this.hideTour();
+  }
+  // Takes the tour out of the editor; it can be opened again while activeTour is set.
+  hideTour() {
+    this.voice.stop();
     this.tourThread?.dispose();
     this.tourThread = null;
     this.runtime?.endTour();
@@ -2728,10 +3106,15 @@ class Review {
       return { path: st.ev.rel, uri: (st.ev.side === 'old' ? this.baseUri(file) : file).toString(),
         start: st.start, end: st.end, title: st.title, note: `${i + 1}/${stops.length} · ${st.title}`, explain: [st.explanation] };
     });
-    this.closeReading();
     this.activeTour = { answer, stops, steps, index: 0 };
-    rt.actions.tour.start(answer.title, steps);
-    return this.showAnswerStop(0);
+    if (this.inExplore()) return this.openTour();
+    vscode.window.setStatusBarMessage('Walkthrough ready in the Ask tab', 5000);
+  }
+  async openTour() {
+    const { answer, steps, index } = this.activeTour;
+    this.closeReading();
+    this.runtime.actions.tour.start(answer.title, steps);
+    return this.showAnswerStop(index, !this.activeTour.paused);
   }
   showTourThread(uri, st, idx, total) {
     this.tourThread?.dispose();
@@ -2739,10 +3122,12 @@ class Review {
     const links = [];
     if (idx > 0) links.push('[$(arrow-left) Previous](command:agentReview.tourPrevious)');
     if (idx + 1 < total) links.push('[Next $(arrow-right)](command:agentReview.tourNext)');
+    if (this.cfg('voice.enabled', false)) links.push(this.activeTour?.paused ? '[$(play) Resume](command:agentReview.tourPause)' : '[$(debug-pause) Pause](command:agentReview.tourPause)');
+    if (this.cfg('voice.enabled', false)) links.push(`[$(dashboard) ${this.voiceSpeed()}x](command:agentReview.voiceSpeed)`);
     links.push(idx + 1 === total ? '[Finish](command:agentReview.tourEnd)' : '[End](command:agentReview.tourEnd)');
     // Only fixed navigation links are trusted. Explanation text is always literal.
     const controls = new vscode.MarkdownString(links.join('  |  '), true);
-    controls.isTrusted = { enabledCommands: ['agentReview.tourNext', 'agentReview.tourPrevious', 'agentReview.tourEnd'] };
+    controls.isTrusted = { enabledCommands: ['agentReview.tourNext', 'agentReview.tourPrevious', 'agentReview.tourPause', 'agentReview.voiceSpeed', 'agentReview.tourEnd'] };
     const line = Math.max(0, st.start - 2);
     const thread = this.tourThread = this.comments().createCommentThread(uri, new Range(line, 0, line, 0), [
       { body: st.explanation, mode: vscode.CommentMode.Preview, author: { name: st.title } },
@@ -2752,12 +3137,15 @@ class Review {
     thread.canReply = false;
     thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
   }
-  async showAnswerStop(idx) {
+  // With replay off, the stop is only shown again: a pause stays a pause, and the voice reads on.
+  async showAnswerStop(idx, replay = true) {
     const tour = this.activeTour;
     if (!tour || !tour.stops[idx]) return;
     const { answer, stops, steps } = tour, st = stops[idx];
     const uri = Uri.parse(steps[idx].uri);
-    const current = () => this.activeTour === tour && tour.index === idx;
+    const current = () => this.activeTour === tour && tour.index === idx && this.inExplore();
+    // Moving cuts off the narration at once, and plays the tour again if it was paused.
+    if (replay) { this.voice.cut(); tour.paused = false; }
     tour.index = idx;
     try {
       if (![...this.folders.keys()].some(root => canonicalRoot(root) === st.ev.root) || !isWithinRoot(st.ev.root, st.file)) throw new Error('Source moved outside the workspace.');
@@ -2803,6 +3191,110 @@ class Review {
     };
     this.wt.bumpRevision();
     this.sidebar.postWalkthrough(this.wt.project());
+    if (replay) void this.narrate(tour, idx);
+  }
+  // Reads the stop aloud. With autoplay on, a stop heard to the end moves the tour on.
+  async narrate(tour, idx) {
+    // Called without awaiting, so the tour may have moved or paused since.
+    const playing = () => this.activeTour === tour && tour.index === idx && !tour.paused && this.inExplore();
+    // An unset value means a test host; the editor always supplies the default.
+    if (!this.cfg('voice.enabled', false) || !playing()) return;
+    const st = tour.stops[idx];
+    const opts = await this.voiceOptions(message => vscode.window.setStatusBarMessage(`Vetted: ${message}`, 8000));
+    if (!playing()) return;
+    if (opts.engine === 'openrouter' && !opts.apiKey) vscode.window.setStatusBarMessage('Vetted: using the local voice. Add an OpenRouter key in the AI tab to use OpenRouter.', 5000);
+    if (opts.apiKey && idx === 0) vscode.window.setStatusBarMessage('Vetted: getting the voice from OpenRouter…', 5000); // a long stop can take ten seconds
+    const clip = tour.clip = {}; // what is being read now
+    const words = s => `${s.title}. ${s.explanation}`;
+    const reading = this.voice.speak(words(st), opts);
+    this.voice.prepare(tour.stops.slice(idx + 1, idx + 3).map(words), opts); // so that Next is heard at once
+    const heard = await reading;
+    if (tour.clip === clip) tour.clip = null;
+    if (heard && playing() && this.cfg('voice.autoplay', false) && idx + 1 < tour.stops.length) return this.showAnswerStop(idx + 1);
+  }
+  // Pause stops the voice and leaves you free to look around. Resume goes back
+  // to the stop the tour was on and reads it again from the start.
+  async tourPause() {
+    const tour = this.activeTour;
+    if (!tour) return;
+    if (tour.paused) return this.showAnswerStop(tour.index);
+    tour.paused = true;
+    this.voice.cut();
+    this.showTourThread(Uri.parse(tour.steps[tour.index].uri), tour.stops[tour.index], tour.index, tour.stops.length);
+  }
+  // Settings files can hold any number, so it is kept to what the voices can do.
+  voiceSpeed() {
+    return Math.min(3, Math.max(0.5, Number(this.cfg('voice.speed', 1)) || 1));
+  }
+  async pickVoiceSpeed() {
+    const now = this.voiceSpeed();
+    const pick = await vscode.window.showQuickPick(VOICE_SPEEDS.map(x => ({ label: `${x}x`, description: x === now ? 'now' : '', value: x })), { title: 'Walkthrough voice speed' });
+    if (pick) await vscode.workspace.getConfiguration('agentReview').update('voice.speed', pick.value, vscode.ConfigurationTarget.Global);
+  }
+  // A stop being read starts over at the new speed. One that is paused or finished stays quiet.
+  voiceSpeedChanged() {
+    const tour = this.activeTour;
+    if (!tour) return;
+    if (this.tourThread) this.showTourThread(Uri.parse(tour.steps[tour.index].uri), tour.stops[tour.index], tour.index, tour.stops.length);
+    if (tour.clip && !tour.paused) void this.narrate(tour, tour.index);
+  }
+  async voiceKey() {
+    // Without a readable key, the local voice reads instead.
+    return this.context.secrets ? this.context.secrets.get(VOICE_KEY).catch(err => { this.log(`Voice key: ${err.message}`); return null; }) : null;
+  }
+  async voiceOptions(onError) {
+    const engine = this.cfg('voice.engine', 'local');
+    return {
+      engine,
+      speed: this.voiceSpeed(),
+      apiKey: engine === 'openrouter' ? await this.voiceKey() : null,
+      localVoice: this.cfg('voice.localVoice', ''),
+      model: this.cfg('voice.openRouterModel', ''),
+      voice: this.cfg('voice.openRouterVoice', ''),
+      onError: message => { this.log(`Voice: ${message}`); onError(message); },
+    };
+  }
+  async allowOpenRouterVoice() {
+    return await vscode.window.showWarningMessage('With the OpenRouter voice, each tour stop\'s explanation of your code is sent to OpenRouter to be read aloud. Known secrets are removed first. The local voice sends nothing.', { modal: true }, 'Use OpenRouter') === 'Use OpenRouter';
+  }
+  // Settings from the voice card of the AI tab. A blank field goes back to its default.
+  // The key is kept in the editor's secret storage, never in settings.
+  async saveVoice(msg) {
+    const text = v => typeof v === 'string' ? v.trim() : '';
+    const engine = msg.engine === 'openrouter' ? 'openrouter' : 'local', key = text(msg.apiKey);
+    if (engine === 'openrouter') {
+      if (!key && !await this.voiceKey()) { this.aiNotice = 'Enter an OpenRouter API key first.'; return false; }
+      if (this.cfg('voice.engine', 'local') !== 'openrouter' && !await this.allowOpenRouterVoice()) { this.aiNotice = 'Voice settings not changed.'; return false; }
+      if (key) await this.context.secrets.store(VOICE_KEY, key);
+    }
+    const conf = vscode.workspace.getConfiguration('agentReview');
+    const model = text(msg.model) || undefined;
+    // A blank voice is a choice of its own for a model that has none, so only a blank model resets it.
+    for (const [name, value] of [['engine', engine], ['localVoice', text(msg.localVoice) || undefined], ['openRouterModel', model], ['openRouterVoice', model && text(msg.voice)]]) {
+      if (this.cfg(`voice.${name}`) !== value) await conf.update(`voice.${name}`, value, vscode.ConfigurationTarget.Global);
+    }
+    this.aiNotice = 'Voice settings saved.';
+    return true;
+  }
+  // Reads one fixed sentence, with nothing from the project in it.
+  async playVoiceSample() {
+    if (this.activeTour && !this.activeTour.paused) await this.tourPause();
+    const sample = this.voiceSample = {};
+    const opts = await this.voiceOptions(message => { this.aiNotice = message; });
+    await this.postAiState();
+    if (this.voiceSample !== sample) return;
+    await this.voice.speak('This is how your walkthroughs will sound.', opts);
+    if (this.voiceSample !== sample) return;
+    this.voiceSample = null;
+    return this.postAiState();
+  }
+  async setVoiceKey() {
+    if (!await this.allowOpenRouterVoice()) return;
+    const key = await vscode.window.showInputBox({ title: 'OpenRouter API key for tour narration', password: true, ignoreFocusOut: true, placeHolder: 'sk-or-...' });
+    if (!key || !key.trim()) return;
+    await this.context.secrets.store(VOICE_KEY, key.trim());
+    await vscode.workspace.getConfiguration('agentReview').update('voice.engine', 'openrouter', vscode.ConfigurationTarget.Global);
+    return this.postAiState();
   }
   async sendGenerateRequest() {
     const draft = this.draftRequest;
@@ -2931,16 +3423,19 @@ class Review {
   }
   // The page sends the position in the list it was shown, never a path.
   async openRead(index) {
-    const r = Number.isInteger(index) ? this.activeTour?.answer.reads?.[index] : null;
-    if (!r || ![...this.folders.keys()].some(root => canonicalRoot(root) === r.root)) return;
-    const file = path.join(r.root, r.rel);
-    if (!isWithinRoot(r.root, file)) return;
-    const doc = await vscode.workspace.openTextDocument(Uri.file(file));
-    const end = r.endLine <= doc.lineCount ? doc.lineAt(r.endLine - 1).text.length : 0;
-    await vscode.window.showTextDocument(doc, { selection: new Range(r.startLine - 1, 0, r.endLine - 1, end), preview: true });
+    const r = Number.isInteger(index) ? (this.activeTour?.answer || this.story)?.reads?.[index] : null;
+    if (r) return this.openSource(r, r.startLine, r.endLine);
+  }
+  // Opens code that was shown to the model, if its folder is still part of this window.
+  async openSource({ root, rel, side }, startLine, endLine, where) {
+    const file = path.join(root, rel);
+    if (![...this.folders.keys()].some(r => canonicalRoot(r) === root) || !isWithinRoot(root, file)) return;
+    const uri = Uri.file(file), doc = await vscode.workspace.openTextDocument(side === 'old' ? this.baseUri(uri) : uri);
+    const inFile = n => Math.min(doc.lineCount, Math.max(1, Math.round(n) || 1)), last = inFile(endLine);
+    await vscode.window.showTextDocument(doc, { selection: new Range(inFile(startLine) - 1, 0, last - 1, doc.lineAt(last - 1).text.length), preview: true, ...where });
   }
   async tourNav(action) {
-    if (action === 'end') return this.resumeReview();
+    if (action === 'end') return this.resumeReview({ end: true });
     if (this.activeTour) return this.showAnswerStop(this.activeTour.index + (action === 'next' ? 1 : -1));
   }
   onSidebarReady(instanceId) {
@@ -2975,23 +3470,14 @@ class Review {
     }
     switch (msg.action) {
       case 'setMode':
-        if (msg.mode === 'explore') this.enterExplore();
+        if (msg.mode === 'explore') await this.returnToExplore();
         else if (msg.mode === 'inbox') {
-          this.searchId = null;
-          this.genAbort?.abort();
-          if (this.activeTour || this.genAbort) {
-            this.genAbort = null;
-            this.draftRequest = null;
-            this.wt.end();
-          }
-          this.clearTour();
-          this.paneMode = 'inbox';
-          this.wt.setMode('inbox');
+          this.leaveExplore();
           this.sidebar.postWalkthrough(this.wt.project());
         }
         return;
       case 'resumeReview':
-        return this.resumeReview();
+        return this.resumeReview({ end: msg.end === true });
       case 'openChange': {
         const c = msg.cid && await this.resolveChange(msg.cid);
         if (!c) return;
@@ -3009,7 +3495,19 @@ class Review {
         return picked && this.setCliApproval(picked, msg.cid);
       }
       case 'explore':
-        return this.prepareExplore(msg.question, { cid: msg.cid, ask: true, ...(msg.scope === 'project' ? { scope: 'project' } : {}) });
+        return this.prepareExplore(msg.question, { cid: msg.cid, ask: true, ...(msg.scope === 'project' ? { scope: 'project' } : {}), ...(msg.format === 'story' ? { format: 'story' } : {}) });
+      case 'showStory':
+        return this.showStory();
+      case 'openPin':
+        return this.openPin(this.story?.pins[msg.index]);
+      case 'openSaved':
+        return this.openSaved(msg.id);
+      case 'deleteSaved':
+        return this.deleteSaved(msg.id);
+      case 'addResults':
+        return this.addResults();
+      case 'removeResult':
+        return this.removeResult(msg.index);
       case 'openRead':
         return this.openRead(msg.index);
       case 'explainInDepth':
@@ -3021,7 +3519,7 @@ class Review {
       case 'answerStep':
         return this.tourNav(msg.delta > 0 ? 'next' : 'prev');
       case 'showStop':
-        if (this.activeTour) return this.showAnswerStop(this.activeTour.index);
+        if (this.activeTour) return this.showAnswerStop(this.activeTour.index, false);
         return;
       case 'savePresentation':
         this.wt.savePresentation(msg, instanceId);
@@ -3075,15 +3573,16 @@ class Review {
         this.searchId = null;
         if (this.genAbort && this.draftRequest) {
           this.wt.status = 'preview';
-          this.wt.view = { title: 'Scope preview', question: this.draftRequest.request.question, scopePreview: this.draftRequest.scope === 'project' ? undefined : this.draftRequest.preview, configured: this.getAgentConfig().configured };
+          this.wt.view = { title: 'Scope preview', question: this.draftRequest.request.question, scopePreview: this.sendablePreview(this.draftRequest), configured: this.getAgentConfig().configured };
           this.wt.bumpRevision();
         }
-        if (this.genAbort) { this.genAbort.abort(); this.genAbort = null; }
+        if (this.genAbort) { this.genAbort.abort(); this.genAbort = null; this.closeStory(); }
         this.wt.cancelRequest(msg.requestId);
         return this.sidebar.postWalkthrough(this.wt.project());
       case 'end':
       case 'back':
         this.clearTour();
+        this.closeStory();
         this.searchId = null;
         this.genAbort?.abort();
         if (msg.action === 'back' && this.wt.returnStack.length > 0) {
@@ -3163,6 +3662,11 @@ async function activate(context) {
     tourNext: () => r.tourNav('next'),
     tourPrevious: () => r.tourNav('prev'),
     tourEnd: () => r.tourNav('end'),
+    tourPause: () => r.tourPause(),
+    voiceSpeed: () => r.pickVoiceSpeed(),
+    setVoiceKey: () => r.setVoiceKey(),
+    addResults: (uri, uris) => r.addResults(uris?.length ? uris : uri && [uri]),
+    hearPin: (scene, beat) => r.hearPin(scene, beat),
     resetHistory: () => r.resetHistory(),
     manageStorage: () => r.manageStorage(),
     readHere: (cid, at) => r.readHere(cid, at),
@@ -3170,7 +3674,7 @@ async function activate(context) {
   };
   for (const [k, fn] of Object.entries(commands)) sub(vscode.commands.registerCommand(`agentReview.${k}`, safe(fn)));
   sub(
-    r.status, r.added, r.removed, r.risky, r.lensChanged, r.baseChanged, r.badgeChanged,
+    r.status, r.added, r.removed, r.risky, r.pinMark, r.pinHead, r.lensChanged, r.baseChanged, r.badgeChanged,
     vscode.window.registerWebviewViewProvider('agentReview.sidebar', r.sidebar),
     vscode.window.registerFileDecorationProvider({ onDidChangeFileDecorations: r.badgeChanged.event, provideFileDecoration: u => r.decoration(u) }),
     vscode.window.onDidChangeWindowState(safe(async e => { if (e.focused) for (const [root, f] of [...r.folders]) if (!f.worktree) await r.worktrees(root); })),
@@ -3221,10 +3725,11 @@ async function activate(context) {
       await r.refresh();
     })),
     ...(typeof w.onDidChangeConfiguration === 'function'
-      ? [w.onDidChangeConfiguration(safe(async e => { if (e.affectsConfiguration('agentReview')) { if (e.affectsConfiguration('agentReview.fontSize') && typeof r.sidebar.postFontSize === 'function') { r.sidebar.postFontSize(r.fontSize()); await r.postAiState(); } if (!r.cfg('explain.automatic', true)) r.cancelExplanation(); if (r.wt) r.wt.onEnvironmentChange({ kind: 'config' }); await r.syncWorkspaceFolders(); await r.decorateAll(); } }))]
+      ? [w.onDidChangeConfiguration(safe(async e => { if (e.affectsConfiguration('agentReview')) { if (e.affectsConfiguration('agentReview.fontSize') && typeof r.sidebar.postFontSize === 'function') { r.sidebar.postFontSize(r.fontSize()); await r.postAiState(); } if (!r.cfg('explain.automatic', true)) r.cancelExplanation(); if (e.affectsConfiguration('agentReview.voice')) { if (!r.cfg('voice.enabled', false)) r.voice.stop(); if (e.affectsConfiguration('agentReview.voice.speed')) r.voiceSpeedChanged(); await r.storyVoice(); await r.postAiState(); } if (r.wt && !['fontSize', 'explain.automatic', 'voice'].some(k => e.affectsConfiguration(`agentReview.${k}`))) r.wt.onEnvironmentChange({ kind: 'config' }); await r.syncWorkspaceFolders(); await r.decorateAll(); } }))]
       : []),
-    { dispose: () => { r.closeReading(); r.cancelExplanation(); r.genAbort?.abort(); clearTimeout(r.announceTimer); clearTimeout(r.writeTimer); clearTimeout(r.focusTimer); if (r.player) r.player.dispose(); if (r.runtime) { r.activeTour = null; r.runtime.dispose(); } for (const k of [...r.folders.keys()]) r.removeFolder(k); } },
+    { dispose: () => { r.voice.stop(); r.closeStory(); r.closeReading(); r.cancelExplanation(); r.genAbort?.abort(); clearTimeout(r.announceTimer); clearTimeout(r.writeTimer); clearTimeout(r.focusTimer); if (r.player) r.player.dispose(); if (r.runtime) { r.activeTour = null; r.runtime.dispose(); } for (const k of [...r.folders.keys()]) r.removeFolder(k); } },
   );
+  await safe(() => r.listSaved())();
   await safe(() => r.sweepStores())();
   for (const f of [...w.workspaceFolders || []].sort((a, b) => a.uri.fsPath.length - b.uri.fsPath.length)) await safe(() => r.addFolder(f))();
   await r.refresh();

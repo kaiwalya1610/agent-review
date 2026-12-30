@@ -39,16 +39,25 @@ const vs = {
     selectChatModels: async () => [{
       name: 'Fake', sendRequest: async messages => {
         h.packets.push(messages[0]);
-        const reply = h.reply;
+        const reply = await (typeof h.reply === 'function' ? h.reply(JSON.parse(messages[0])) : h.reply);
         await new Promise(r => setTimeout(r, h.delay));
-        return { text: [JSON.stringify(reply)] };
+        return { text: [typeof reply === 'string' ? reply : JSON.stringify(reply)] };
       },
     }],
   },
   LanguageModelChatMessage: { User: v => v }, CancellationTokenSource: class { cancel() {} dispose() {} },
   languages: { registerCodeLensProvider: on },
   commands: { registerCommand: (k, f) => { h.commands[k] = f; return disp; }, executeCommand: async () => {}, getCommands: async () => ['workbench.action.chat.open'] },
+  ViewColumn: { Active: -1, Beside: -2 },
   window: {
+    createWebviewPanel: () => {
+      const tab = { posted: [], disposed: false, title: '' };
+      let receive, closed;
+      const webview = { cspSource: 'x:', asWebviewUri: u => u, postMessage: m => tab.posted.push(m.host), onDidReceiveMessage: f => { receive = f; } };
+      Object.assign(tab, { webview, reveal() {}, onDidDispose: f => { closed = f; }, dispose() { if (!tab.disposed) { tab.disposed = true; closed(); } }, say: m => receive(m) });
+      h.panels.push(tab);
+      return tab;
+    },
     createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }), createTextEditorDecorationType: o => ({ o, dispose() {} }),
     registerWebviewViewProvider: on, registerFileDecorationProvider: on, onDidChangeWindowState: on,
     setStatusBarMessage: m => { h.statuses.push(m); }, visibleTextEditors: [], activeTextEditor: undefined,
@@ -64,7 +73,7 @@ const vs = {
     createFileSystemWatcher: p => ({ onDidChange: f => (h.watchers.push({ pattern: p.pattern, fire: f }), disp), onDidCreate: on, onDidDelete: on, dispose() {} }),
     registerTextDocumentContentProvider: on, onWillSaveTextDocument: on, onDidSaveTextDocument: on, onDidSaveNotebookDocument: on,
     onDidChangeTextDocument: on, onDidCreateFiles: on, onDidDeleteFiles: on, onDidRenameFiles: on, onDidChangeWorkspaceFolders: on,
-    onDidChangeConfiguration: on, openTextDocument: async o => o,
+    onDidChangeConfiguration: on, openTextDocument: async o => o, findFiles: async () => [],
   },
 };
 const load = Module._load; Module._load = (n, ...a) => (n === 'vscode' ? vs : load(n, ...a));
@@ -85,7 +94,7 @@ const FILES = Object.fromEntries(['a', 'b', 'c'].map(n => [`${n}.js`, [src(n, 3)
 let Review;
 async function project(files = FILES, { git } = {}) {
   if (!Review) Review = (await activate({ subscriptions: [], storageUri: uri(fs.mkdtempSync(path.join(os.tmpdir(), 'art-op0-'))) })).constructor;
-  Object.assign(h, { posts: [], statuses: [], shown: [], threads: [], packets: [], reply: ANSWER, delay: 0, clip: '' });
+  Object.assign(h, { posts: [], statuses: [], shown: [], threads: [], packets: [], reply: ANSWER, delay: 0, clip: '', panels: [] });
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'art-onpar-'))), root = path.join(dir, 'p');
   fs.mkdirSync(root);
   if (git) execFileSync('git', ['-C', root, 'init', '-q'], { stdio: 'pipe' });
@@ -572,6 +581,8 @@ test('Read here opens one literal thread, follows to the next change and closes 
   const openDoc = vs.workspace.openTextDocument;
   vs.workspace.openTextDocument = async () => { throw new Error('stop after the start'); };
   await r.startAnswerTour(r.draftRequest, { ...ANSWER, title: 'q' });
+  assert.deepEqual([started, open().length], [0, 1]); // the reader is in Inbox: the answer waits and what they read stays open
+  await r.returnToExplore();
   vs.workspace.openTextDocument = openDoc;
   assert.deepEqual([started, r.reading, thread.disposed], [1, null, true]);
   assert.equal(h.threads.filter(t => !t.disposed && t.label.startsWith('Reading')).length, 0);
@@ -595,4 +606,437 @@ test('refresh requests made while a pass is reading still pick up the journal wr
   const burst = [r.refresh(), r.refresh(), r.refresh()];
   release(); await Promise.all([first, ...burst]);
   assert.equal(r.card(p.change('a.js').cid).why, 'written meanwhile');
+});
+
+// A tour of the three files, with a fake voice that holds each clip until the test ends it.
+async function voiceTour(settings = {}) {
+  const p = await project(), { r, root } = p;
+  const said = [], clips = [], prepared = [];
+  let stops = 0;
+  r.paneMode = 'explore';
+  r.voice = {
+    cut() { for (const c of clips.splice(0)) c.end(false); },
+    stop() { stops++; this.cut(); },
+    prepare(texts) { prepared.push(texts); },
+    speak(text) { said.push(text); return new Promise(resolve => clips.push({ text, end: resolve })); },
+  };
+  const conf = { 'voice.enabled': true, 'voice.autoplay': false, 'voice.engine': 'local', ...settings };
+  r.cfg = (key, fallback) => key in conf ? conf[key] : fallback;
+  const shown = [];
+  r.runtime = { endTour() {}, actions: { tour: { start() {} }, goToStep: async i => { shown.push(i); } } };
+  const docs = {};
+  vs.workspace.openTextDocument = async u => docs[u.fsPath];
+  const stopsOf = ['a.js', 'b.js', 'c.js'].map((rel, i) => {
+    const d = docs[path.join(root, rel)] = p.doc(rel);
+    return { file: path.join(root, rel), start: 1, end: 3, title: `Stop ${i + 1}`, location: `${rel}:1-3`, explanation: `**${rel}** returns early.`,
+      ev: { root: canonicalRoot(root), rel, side: 'new', startLine: 1, endLine: 3, text: d.getText().split('\n').slice(0, 3).join('\n') } };
+  });
+  r.activeTour = { answer: { title: 'q' }, stops: stopsOf, steps: stopsOf.map(st => ({ uri: uri(st.file).toString() })), index: 0 };
+  const settle = () => new Promise(res => setTimeout(res, 0));
+  const end = async () => { clips.splice(0).forEach(c => c.end(true)); await settle(); await settle(); };
+  return { r, conf, said, clips, prepared, shown, settle, end, stopCount: () => stops, thread: () => open().find(t => t.label.startsWith('Step')) };
+}
+const { canonicalRoot } = require('../src/walkthrough/evidence');
+
+test('voice: each stop is read aloud, and moving or ending the tour cuts it off', async () => {
+  const v = await voiceTour(), { r } = v;
+  await r.showAnswerStop(0); await v.settle();
+  assert.deepEqual(v.said, ['Stop 1. **a.js** returns early.']);
+  assert.equal(v.clips.length, 1);
+  await r.tourNav('next'); await v.settle();
+  assert.equal(r.activeTour.index, 1);
+  assert.deepEqual(v.said.slice(1), ['Stop 2. **b.js** returns early.']);
+  assert.equal(v.clips.length, 1, 'the clip for stop 1 was cut off');
+  await v.end();
+  assert.equal(r.activeTour.index, 1, 'without autoplay the tour waits at the stop');
+  await r.tourNav('prev'); await v.settle();
+  assert.equal(v.said.at(-1), 'Stop 1. **a.js** returns early.');
+  const before = v.stopCount();
+  r.clearTour();
+  assert.ok(v.stopCount() > before);
+  assert.equal(v.clips.length, 0);
+});
+
+test('voice: the next two stops are made ready while one is read', async () => {
+  const v = await voiceTour(), { r } = v;
+  await r.showAnswerStop(0); await v.settle();
+  await r.tourNav('next'); await v.settle();
+  assert.deepEqual(v.prepared, [['Stop 2. **b.js** returns early.', 'Stop 3. **c.js** returns early.'], ['Stop 3. **c.js** returns early.']]);
+});
+
+test('voice: leaving the Ask pane stops it, and coming back reads the stop again unless it was paused', async () => {
+  const v = await voiceTour(), { r } = v;
+  await r.showAnswerStop(1); await v.settle();
+  r.leaveExplore(); await v.settle();
+  assert.equal(v.clips.length, 0, 'silent once the tour is out of sight');
+  await r.returnToExplore(); await v.settle();
+  assert.deepEqual([r.activeTour.index, v.said.length, v.clips.length], [1, 2, 1]);
+  await r.tourPause();
+  r.leaveExplore();
+  await r.returnToExplore(); await v.settle();
+  assert.deepEqual([r.activeTour.paused, v.said.length], [true, 2]);
+});
+
+test('voice: the old clip is cut before the next stop is opened, not after', async () => {
+  const v = await voiceTour(), { r } = v;
+  await r.showAnswerStop(0); await v.settle();
+  let release;
+  r.runtime.actions.goToStep = () => new Promise(res => { release = res; });
+  const moving = r.tourNav('next');
+  assert.equal(v.clips.length, 0);
+  await v.settle(); release(); await moving;
+});
+
+test('voice: the sidebar location link shows the stop without unpausing or restarting it', async () => {
+  const v = await voiceTour(), { r } = v;
+  const click = async () => { await r.handleWalkthrough({ action: 'showStop' }); await v.settle(); };
+  await r.showAnswerStop(1); await v.settle();
+  await click();
+  assert.deepEqual([v.said.length, v.clips.length], [1, 1], 'the voice reads on');
+  await r.tourPause();
+  await click();
+  assert.deepEqual([r.activeTour.paused, v.said.length, v.shown.at(-1)], [true, 1, 1]);
+  assert.match(v.thread().comments[1].body.value, /Resume/);
+});
+
+test('voice: a key that cannot be read falls back to the local voice', async () => {
+  const v = await voiceTour({ 'voice.engine': 'openrouter' }), { r } = v;
+  r.context.secrets.get = async () => { throw new Error('keyring locked'); };
+  await r.showAnswerStop(0); await v.settle();
+  assert.equal(v.said.length, 1);
+});
+
+test('voice: pause leaves you free to look around, resume replays the same stop', async () => {
+  const v = await voiceTour(), { r } = v;
+  await r.showAnswerStop(1); await v.settle();
+  assert.match(v.thread().comments[1].body.value, /Pause\]\(command:agentReview\.tourPause\)/);
+  assert.ok(v.thread().comments[1].body.isTrusted.enabledCommands.includes('agentReview.tourPause'));
+  const shownBefore = v.shown.length;
+  await r.tourPause();
+  assert.equal(r.activeTour.paused, true);
+  assert.equal(v.clips.length, 0, 'pause cuts the audio');
+  assert.equal(v.shown.length, shownBefore, 'pause does not move the editor');
+  assert.match(v.thread().comments[1].body.value, /Resume\]\(command:agentReview\.tourPause\)/);
+  await v.end();
+  assert.equal(r.activeTour.index, 1);
+  assert.equal(v.said.length, 1);
+  await r.tourPause(); await v.settle();
+  assert.equal(r.activeTour.paused, false);
+  assert.equal(r.activeTour.index, 1);
+  assert.equal(v.shown.at(-1), 1, 'resume shows the paused stop again');
+  assert.deepEqual(v.said, ['Stop 2. **b.js** returns early.', 'Stop 2. **b.js** returns early.']);
+  // Next while paused moves on and plays again.
+  await r.tourPause();
+  await r.tourNav('next'); await v.settle();
+  assert.equal(r.activeTour.paused, false);
+  assert.equal(v.said.at(-1), 'Stop 3. **c.js** returns early.');
+});
+
+test('voice: a pause during the move to a stop keeps it silent', async () => {
+  const v = await voiceTour(), { r } = v;
+  let release;
+  r.runtime.actions.goToStep = () => new Promise(res => { release = res; });
+  const moving = r.showAnswerStop(0);
+  await v.settle();
+  r.activeTour.paused = true; // what tourPause does, while goToStep is pending
+  release(); await moving; await v.settle();
+  assert.deepEqual(v.said, []);
+});
+
+test('voice: autoplay moves on only after a clip is heard to the end, and stops at the last stop', async () => {
+  const v = await voiceTour({ 'voice.autoplay': true }), { r } = v;
+  await r.showAnswerStop(0); await v.settle();
+  v.clips[0].end(false); await v.settle(); // cut off or failed
+  assert.equal(r.activeTour.index, 0);
+  await r.showAnswerStop(0); await v.settle();
+  await v.end();
+  assert.equal(r.activeTour.index, 1);
+  await v.end();
+  assert.equal(r.activeTour.index, 2);
+  await v.end();
+  assert.equal(r.activeTour.index, 2, 'the last stop stays on screen');
+  assert.equal(v.said.length, 4);
+  // Paused, a finished clip does not advance.
+  await r.showAnswerStop(1); await v.settle();
+  const clip = v.clips[0];
+  r.activeTour.paused = true; clip.end(true); await v.settle(); await v.settle();
+  assert.equal(r.activeTour.index, 1);
+});
+
+test('voice: off means silent, and no Pause link', async () => {
+  const v = await voiceTour({ 'voice.enabled': false }), { r } = v;
+  await r.showAnswerStop(0); await v.settle();
+  assert.deepEqual(v.said, []);
+  assert.doesNotMatch(v.thread().comments[1].body.value, /tourPause/);
+});
+
+test('voice settings: OpenRouter needs a key and consent, and the key never reaches the page', async t => {
+  const { r } = await project(), KEY = 'agentReview.voice.openRouterKey', secrets = r.context.secrets;
+  const conf = { 'voice.enabled': true, 'voice.engine': 'local' };
+  r.cfg = (key, fallback) => conf[key] ?? fallback;
+  const { getConfiguration } = vs.workspace, warn = vs.window.showWarningMessage;
+  t.after(() => { vs.workspace.getConfiguration = getConfiguration; vs.window.showWarningMessage = warn; });
+  vs.workspace.getConfiguration = () => ({ get: k => conf[k], update: async (k, v) => { if (v === undefined) delete conf[k]; else conf[k] = v; } });
+  let asked = 0, answer;
+  vs.window.showWarningMessage = async () => { asked++; return answer; };
+  const save = o => r.handleAi({ action: 'saveVoice', engine: 'openrouter', localVoice: '', model: 'm', voice: 'v', apiKey: '', ...o });
+
+  await save();
+  assert.deepEqual([asked, conf['voice.engine']], [0, 'local'], 'no key, no change');
+  await save({ apiKey: 'sk-or-private' });
+  assert.deepEqual([asked, conf['voice.engine'], await secrets.get(KEY)], [1, 'local', undefined], 'declined: nothing is stored');
+  answer = 'Use OpenRouter';
+  await save({ apiKey: ' sk-or-private ' });
+  assert.deepEqual([asked, conf['voice.engine'], conf['voice.openRouterModel'], await secrets.get(KEY)], [2, 'openrouter', 'm', 'sk-or-private']);
+  await save({ model: 'no/voices', voice: '' });
+  assert.equal(conf['voice.openRouterVoice'], '', 'a model may have no voice');
+  await save({ model: '', voice: '' });
+  assert.equal('voice.openRouterVoice' in conf, false);
+  assert.equal(asked, 2, 'asked once, when it is turned on');
+  assert.equal('voice.openRouterModel' in conf, false, 'blank goes back to the default');
+  const ai = await r.getAiState();
+  assert.equal(ai.voice.hasKey, true);
+  assert.doesNotMatch(JSON.stringify(ai), /sk-or-private/);
+
+  const said = [];
+  r.voice = { stop() {}, cut() {}, prepare() {}, speak: async (text, opts) => { said.push([text, opts.apiKey]); opts.onError('HTTP 402'); return false; } };
+  await r.handleAi({ action: 'playVoice', engine: 'openrouter', model: 'm', voice: 'v' });
+  assert.deepEqual(said, [['This is how your walkthroughs will sound.', 'sk-or-private']]);
+  assert.deepEqual([(await r.getAiState()).notice, r.voiceSample], ['HTTP 402', null]);
+  await r.handleAi({ action: 'clearVoiceKey' });
+  assert.deepEqual([conf['voice.engine'], await secrets.get(KEY)], [undefined, undefined]);
+  await r.handleAi({ action: 'setVoice', name: 'autoplay', on: true });
+  await r.handleAi({ action: 'setVoice', name: 'engine', on: true });
+  assert.deepEqual([conf['voice.autoplay'], conf['voice.engine']], [true, undefined]);
+});
+
+test('voice speed: a change re-reads the stop being read, and leaves a finished or paused one quiet', async () => {
+  const v = await voiceTour({ 'voice.speed': 1.5, 'voice.autoplay': true }), { r, conf } = v;
+  const speeds = [], speak = r.voice.speak;
+  r.voice.speak = (text, opts) => { r.voice.cut(); speeds.push(opts.speed); return speak(text); }; // the real one stops first too
+  await r.showAnswerStop(1); await v.settle();
+  assert.match(v.thread().comments[1].body.value, /1\.5x\]\(command:agentReview\.voiceSpeed\)/);
+  assert.ok(v.thread().comments[1].body.isTrusted.enabledCommands.includes('agentReview.voiceSpeed'));
+  conf['voice.speed'] = 2; r.voiceSpeedChanged(); await v.settle();
+  assert.deepEqual([speeds, v.clips.length, r.activeTour.index], [[1.5, 2], 1, 1], 'the cut clip does not advance the tour');
+  assert.match(v.thread().comments[1].body.value, / 2x\]/);
+  await r.tourPause();
+  conf['voice.speed'] = 3; r.voiceSpeedChanged(); await v.settle();
+  assert.deepEqual([speeds.length, r.activeTour.paused], [2, true]);
+  await r.showAnswerStop(2); await v.settle(); await v.end(); // read to the end
+  conf['voice.speed'] = 1; r.voiceSpeedChanged(); await v.settle();
+  assert.deepEqual(speeds, [1.5, 2, 3]);
+  for (const [set, used] of [[99, 3], [0.1, 0.5], ['fast', 1], [undefined, 1]]) { conf['voice.speed'] = set; assert.equal(r.voiceSpeed(), used); }
+});
+
+// ---- Stories ----
+const { artist, writer } = require('../src/story/prompts');
+const STORY = {
+  title: 'Why five tries', opening: ['A request fails.'], ideas: ['What about zero?'],
+  pages: [1, 2, 3, 4, 5, 6].map(n => ({ title: `Page ${n}`, beats: [{ say: `beat ${n}` }], draw: 'x', uses: [] })),
+};
+const storyReply = packet => packet.instructions === writer(false) ? STORY : packet.instructions === artist ? `<p>page ${packet.page}</p>` : ANSWER;
+const sentWith = instructions => h.packets.map(x => JSON.parse(x)).filter(x => x.instructions === instructions);
+const got = (tab, type) => tab.posted.filter(m => m.type === type);
+const askStory = (p, over = {}) => p.r.handleWalkthrough({ action: 'explore', question: 'why five?', cid: p.change('a.js').cid, format: 'story', ...over });
+async function storyHost() {
+  const p = await project();
+  h.reply = storyReply;
+  return p;
+}
+async function told() {
+  const p = await storyHost();
+  await askStory(p);
+  const tab = h.panels[0];
+  tab.say({ type: 'ready' });
+  await until(() => got(tab, 'page').length === 3);
+  return { ...p, tab };
+}
+
+test('a story question opens one tab, which gets status, story and pages, and leaves a story card with ideas', async () => {
+  const { r, tab } = await told();
+  assert.equal(h.panels.length, 1);
+  const types = tab.posted.map(m => m.type);
+  assert.ok(types.indexOf('status') >= 0 && types.indexOf('status') < types.indexOf('story') && types.indexOf('story') < types.indexOf('page'), types.join());
+  assert.equal(tab.title, 'Why five tries');
+  const { view } = r.wt.project();
+  assert.deepEqual([view.story, view.title, view.followUps], [true, 'Why five tries', ['What about zero?']]);
+});
+
+test('a story needs the same consent as an answer: with no provider it is an offer, and nothing is sent', async t => {
+  const p = await storyHost(), { r } = p, bin = fs.mkdtempSync(path.join(os.tmpdir(), 'art-story-bin-')), ran = path.join(bin, 'ran'), before = process.env.PATH;
+  fs.writeFileSync(path.join(bin, 'agy'), `#!/bin/sh\ntouch ${ran}\n`, { mode: 0o755 });
+  process.env.PATH = bin + path.delimiter + before;
+  const models = vs.lm.selectChatModels;
+  vs.lm.selectChatModels = async () => [];
+  t.after(() => { process.env.PATH = before; vs.lm.selectChatModels = models; });
+  p.global.delete('agentReview.aiProviders');
+  await askStory(p);
+  assert.ok(r.wt.view.offer);
+  assert.equal(r.story, null);
+  assert.ok(h.panels.every(x => x.disposed));
+  assert.deepEqual(h.packets, []);
+  assert.equal(fs.existsSync(ran), false);
+});
+
+test('a page drawn after the provider is switched off is not sent to it', async () => {
+  const { r, tab, global } = await told();
+  tab.say({ type: 'at', scene: 'p1', beat: 0 });
+  await until(() => got(tab, 'page').length === 4);
+  global.set('agentReview.aiProviders', { ...PROVIDERS, providers: { editor: { enabled: false } } });
+  const sent = sentWith(artist).length;
+  tab.say({ type: 'at', scene: 'p2', beat: 0 });
+  await until(() => got(tab, 'page').length === 5);
+  assert.equal(sentWith(artist).length, sent);
+  assert.match(got(tab, 'page').at(-1).html, /beat 5/); // the plain page, made here
+  assert.ok(r.story);
+});
+
+test('a failed script says so in the tab, shows the scope in the sidebar, and retry asks again', async () => {
+  const p = await storyHost(), { r } = p;
+  h.reply = 'not a story';
+  await askStory(p);
+  const tab = h.panels[0];
+  tab.say({ type: 'ready' });
+  assert.equal(got(tab, 'failed').length, 1);
+  assert.equal(r.wt.status, 'preview');
+  assert.equal(r.wt.view.title, 'Scope preview');
+  assert.equal(r.wt.view.question, 'why five?');
+  h.reply = storyReply;
+  tab.say({ type: 'retry' });
+  await until(() => sentWith(writer(false)).length === 2);
+  assert.deepEqual(sentWith(writer(false)).map(x => x.question), ['why five?', 'why five?']);
+  tab.say({ type: 'ready' }); // the retry empties the notebook, which loads again
+  await until(() => got(tab, 'story').length === 1);
+  assert.equal(h.panels.length, 1);
+});
+
+test('a question that is not a story closes the story', async () => {
+  const p = await told(), { r, tab } = p, story = r.story;
+  h.reply = ANSWER;
+  await askStory(p, { format: undefined });
+  assert.equal(r.story, null);
+  assert.equal(story.signal.aborted, true);
+  assert.equal(tab.disposed, true);
+});
+
+test('cancelling ends the story being written', async () => {
+  const p = await storyHost(), { r } = p;
+  let answer;
+  h.reply = () => new Promise(resolve => { answer = resolve; }); // the script stays unwritten until after the cancel
+  const asking = askStory(p);
+  await until(() => sentWith(writer(false)).length);
+  const story = r.story;
+  await r.handleWalkthrough({ action: 'cancel' });
+  answer(STORY);
+  await asking;
+  assert.equal(story.signal.aborted, true);
+  assert.equal(r.story, null);
+  assert.equal(h.panels[0].disposed, true);
+});
+
+test('closing the tab keeps the story, and it opens again where the reader was', async () => {
+  const { r, tab } = await told();
+  tab.say({ type: 'at', scene: 'p2', beat: 0 });
+  tab.dispose();
+  assert.equal(r.storyTab, null);
+  assert.equal(r.story.signal.aborted, false);
+  await r.handleWalkthrough({ action: 'showStory' });
+  const again = h.panels[1];
+  again.say({ type: 'ready' });
+  assert.deepEqual(got(again, 'story')[0].at, { scene: 'p2', beat: 0 });
+  assert.ok(got(again, 'page').length >= 3);
+  assert.equal(sentWith(writer(false)).length, 1);
+});
+
+test('the page can open only code that is evidence, and set only known speeds', async t => {
+  const p = await told(), { r, tab } = p, { getConfiguration, openTextDocument } = vs.workspace, updates = [];
+  t.after(() => Object.assign(vs.workspace, { getConfiguration, openTextDocument }));
+  vs.workspace.openTextDocument = async u => p.doc(path.relative(p.root, u.fsPath));
+  vs.workspace.getConfiguration = () => ({ ...getConfiguration(), update: async (k, v) => { updates.push([k, v]); } });
+  tab.say({ type: 'open', ref: 'nope', startLine: 1, endLine: 2, rel: 'b.js', path: '/etc/hosts' });
+  tab.say({ type: 'open', ref: r.draftRequest.request.evidence[0].id, startLine: 1, endLine: 999 });
+  await until(() => h.shown.length);
+  assert.equal(h.shown.length, 1);
+  assert.equal(h.shown[0].u.uri.fsPath, path.join(p.root, 'a.js'));
+  for (const rate of [7, '2', -1, 1.5]) tab.say({ type: 'rate', rate });
+  await until(() => updates.length);
+  assert.deepEqual(updates, [['voice.speed', 1.5]]);
+});
+
+test('a change of voice settings reaches the open story', async () => {
+  const { r, tab } = await told();
+  r.cfg = (key, fallback) => (key === 'voice.speed' ? 2 : fallback);
+  await r.storyVoice();
+  const last = got(tab, 'voice').at(-1);
+  assert.deepEqual([last.voice.rate, last.voice.on, last.fresh], [2, false, false]);
+});
+
+test('an attached result is listed by a short name and profiled for the writer without its path, and can be removed', async () => {
+  const p = await storyHost(), { r } = p, dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'art-results-'))), file = path.join(dir, 'run.csv');
+  fs.writeFileSync(file, 'step,equity\n1,100\n2,90\n');
+  await r.addResults([uri(file)]);
+  assert.deepEqual(r.wt.project().attachments, [`${path.basename(dir)}/run.csv`]);
+  await askStory(p);
+  const [packet] = sentWith(writer(false));
+  assert.deepEqual(packet.results.datasets.map(d => [d.name, d.rowCount]), [['run.csv', 2]]);
+  assert.ok(!JSON.stringify(packet).includes(dir));
+  assert.deepEqual(r.wt.project().view.resultsRead, ['run.csv']);
+  await r.handleWalkthrough({ action: 'removeResult', index: 0 });
+  assert.deepEqual(r.wt.project().attachments, []);
+});
+
+test('code on a page is pinned in the real file, and the story can be finished, opened again and deleted', async t => {
+  const p = await told(), { r, tab } = p, { openTextDocument } = vs.workspace, warn = vs.window.showWarningMessage;
+  t.after(() => { vs.workspace.openTextDocument = openTextDocument; vs.window.showWarningMessage = warn; vs.window.tabGroups.all = undefined; });
+  vs.workspace.openTextDocument = async u => p.doc(path.relative(p.root, u.fsPath));
+  vs.window.tabGroups.all = [];
+  const e = r.draftRequest.request.evidence.find(x => x.side !== 'old'), from = h.threads.length;
+  tab.say({ type: 'code', scene: 'p1', beat: 0, cards: [{ ref: e.id, startLine: e.startLine, endLine: e.startLine }] });
+  await until(() => got(tab, 'pin').length);
+  assert.match(got(tab, 'pin')[0].label, /^a\.js:\d+$/);
+  const [thread] = h.threads.slice(from);
+  assert.equal(thread.uri.fsPath, path.join(p.root, 'a.js'));
+  assert.equal(thread.comments[0].body, 'beat 1');
+  assert.deepEqual(thread.comments[1].body.isTrusted.enabledCommands, ['agentReview.hearPin']);
+  assert.equal(h.shown.length, 0); // nothing is opened over what the reader has
+  assert.equal(r.wt.project().view.pins.length, 1);
+  // The words move with their code, and go when it changes.
+  const [pin] = r.story.pins, text = p.doc('a.js').getText().split('\n'), shows = lines => r.paintPins({ document: { uri: thread.uri, lineCount: lines.length, lineAt: i => ({ text: lines[i] }) }, setDecorations() {} });
+  shows(['// one', '// two', ...text]);
+  assert.equal(thread.range.start.line, pin.start + 1);
+  shows(text.map((l, i) => (i === pin.start - 1 ? `${l} // new` : l)));
+  assert.equal(thread.disposed, true);
+  shows(text);
+  assert.equal(h.threads.at(-1).disposed, false);
+  // A save that fails does not stop the next one.
+  Object.defineProperty(r, 'shelf', { configurable: true, get: () => ({ save: async () => { throw new Error('disk full'); } }) });
+  await assert.rejects(r.saveStory(r.story), /disk full/);
+  delete r.shelf;
+  await r.saveStory(r.story);
+  await until(() => r.wt.project().saved.length === 1);
+  const [{ id, title }] = r.wt.project().saved, calls = h.packets.length;
+  assert.equal(title, 'Why five tries');
+
+  await r.handleWalkthrough({ action: 'resumeReview', end: true });
+  assert.equal(r.story, null);
+  assert.equal(thread.disposed, true);
+  await r.handleWalkthrough({ action: 'openSaved', id });
+  const again = h.panels.at(-1);
+  again.say({ type: 'ready' });
+  assert.notEqual(again, tab);
+  assert.equal(got(again, 'story')[0].story.title, 'Why five tries');
+  assert.equal(got(again, 'page').length, 3);
+  assert.equal(h.packets.length, calls);
+  assert.equal(h.threads.at(-1).disposed, false);
+  assert.equal(r.pinned.size, 1);
+
+  vs.window.showWarningMessage = async () => undefined;
+  await r.handleWalkthrough({ action: 'deleteSaved', id });
+  assert.equal(r.wt.project().saved.length, 1);
+  vs.window.showWarningMessage = async () => 'Delete';
+  await r.handleWalkthrough({ action: 'deleteSaved', id });
+  r.closeStory();
+  await new Promise(done => setTimeout(done, 700));
+  assert.deepEqual([r.wt.project().saved, await r.shelf.list()], [[], []]);
 });

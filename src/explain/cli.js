@@ -64,24 +64,29 @@ function findAllClis(dirs, customPaths = {}, order = CLI_IDS) {
 // Last meaningful line of what the tool said, for a one-line error.
 const reason = text => String(text || '').trim().split('\n').filter(l => l.trim()).pop()?.replace(/^ERROR:\s*/, '').trim().slice(0, 140) || 'no answer';
 
-function run(cli, args, input, cwd, signal, ms) {
+// With onLine, each finished line goes there and only the last one is returned.
+function run(cli, args, input, cwd, signal, ms, onLine) {
   const env = { ...process.env, PATH: binDirs().join(path.delimiter) };
   delete env.CLAUDECODE; delete env.CLAUDE_CODE_ENTRYPOINT; // a nested session would believe it runs inside Claude Code
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new Error('cancelled'));
     const child = spawn(cli.path, args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
-    let out = '', err = '', over = false;
+    let out = '', last = '', err = '', over = false;
     const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ } };
     const cleanup = () => { clearTimeout(timer); signal?.removeEventListener('abort', stop); };
     const stop = () => { cleanup(); kill(); reject(new Error('cancelled')); };
     const timer = setTimeout(() => { cleanup(); kill(); reject(new Error('timed out')); }, ms);
     signal?.addEventListener('abort', stop, { once: true });
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8'); // a character may be split between two chunks
-    child.stdout.on('data', d => { out += d; if (out.length > MAX_OUT && !over) { over = true; cleanup(); kill(); reject(new Error('answer too large')); } });
+    child.stdout.on('data', d => {
+      out += d;
+      if (onLine) { const lines = out.split('\n'); out = lines.pop(); for (const l of lines) { onLine(l); last = l || last; } }
+      if (out.length > MAX_OUT && !over) { over = true; cleanup(); kill(); reject(new Error('answer too large')); }
+    });
     child.stderr.on('data', d => { err = (err + d).slice(-4000); });
     child.stdin.on('error', () => {}); // the tool may exit before reading everything
     child.on('error', e => { cleanup(); reject(new Error(reason(e.message))); });
-    child.on('close', code => { cleanup(); resolve({ code, out, err }); });
+    child.on('close', code => { cleanup(); resolve({ code, out: out || last, err }); });
     child.stdin.end(input);
   });
 }
@@ -91,7 +96,8 @@ function buildPrompt(instructions, data) {
   return hasData ? `${instructions}\n\nINPUT_JSON:\n${JSON.stringify(data)}` : String(instructions || '');
 }
 
-async function runCli(cli, packet, signal, { deep = false, model = '', timeoutMs } = {}) {
+// onText, if given, hears the reply so far while it is written. Only Claude Code can do that.
+async function runCli(cli, packet, signal, { deep = false, model = '', timeoutMs, onText } = {}) {
   const { instructions, ...data } = packet;
   const trimmedModel = typeof model === 'string' ? model.trim() : '';
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'vetted-ai-'));
@@ -100,10 +106,12 @@ async function runCli(cli, packet, signal, { deep = false, model = '', timeoutMs
     if (cli.id === 'claude') {
       const args = [
         '-p', '--safe-mode', '--tools', '', '--strict-mcp-config', '--no-session-persistence',
-        '--output-format', 'json', '--model', trimmedModel || (deep ? 'sonnet' : 'haiku'),
+        ...(onText ? ['--output-format', 'stream-json', '--verbose', '--include-partial-messages'] : ['--output-format', 'json']), '--model', trimmedModel || (deep ? 'sonnet' : 'haiku'),
         '--system-prompt', instructions,
       ];
-      const { out, err } = await run(cli, args, JSON.stringify(data), dir, signal, ms);
+      let text = '';
+      const heard = l => { if (l.includes('"text_delta"')) onText(text += JSON.parse(l).event.delta.text); };
+      const { out, err } = await run(cli, args, JSON.stringify(data), dir, signal, ms, onText && heard);
       let reply;
       try { reply = JSON.parse(out); } catch { throw new Error(reason(err || out)); }
       if (reply?.is_error || typeof reply?.result !== 'string') throw new Error(reason(reply?.result || err));

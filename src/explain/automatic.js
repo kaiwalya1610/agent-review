@@ -91,7 +91,7 @@ async function runOneProvider(id, { vscode, context, cfg, packet, validate, sign
     const model = await pickEditorModel(vscode, context, pCfg.model, interactive);
     if (signal.aborted) return { ok: false, aborted: true };
     if (!model) return { ok: false, skipped: true, error: 'no permitted editor model' };
-    const raw = await runEditorModel(vscode, model, packet, signal, opts.timeoutMs || 45000, opts.round ? 64000 : 32000);
+    const raw = await runEditorModel(vscode, model, packet, signal, opts.timeoutMs || 45000, opts.round ? 100000 : 32000);
     if (signal.aborted) return { ok: false, aborted: true };
     if (!raw.ok) return { ok: false, error: shortErr(raw.error) };
     const parsed = validate(raw.text);
@@ -104,7 +104,7 @@ async function runOneProvider(id, { vscode, context, cfg, packet, validate, sign
     if (!cli) return { ok: false, error: 'not installed' };
     let text;
     try {
-      text = await runCli(cli, packet, signal, { deep: opts.deep, model: pCfg.model, timeoutMs: opts.timeoutMs });
+      text = await runCli(cli, packet, signal, { deep: opts.deep, model: pCfg.model, timeoutMs: opts.timeoutMs, onText: opts.round?.onText });
     } catch (e) {
       if (signal.aborted) return { ok: false, aborted: true };
       return { ok: false, error: shortErr(e?.message) };
@@ -121,7 +121,7 @@ async function runOneProvider(id, { vscode, context, cfg, packet, validate, sign
 // Runs the user's enabled provider chain in priority order, falling back cleanly on unavailability or error.
 // Nothing is ever sent without consent, trust, and safe (non-secret) files.
 // opts: { deep, dirs, timeoutMs, round }. A round replaces the instructions and reply check and adds fields to the packet:
-// { instructions, validate, data } for a question that may begin without any code (whole-project scope).
+// { instructions, validate, data, onText } for a question that may begin without any code (whole-project scope).
 async function explain(vscode, context, cfg, request, signal, interactive = false, opts = {}) {
   const local = { status: 'local', message: 'Enable an AI provider to add a step-by-step explanation.' };
   if (!vscode.workspace.isTrusted) return { status: 'local', message: 'AI needs a trusted workspace.' };
@@ -145,6 +145,7 @@ async function explain(vscode, context, cfg, request, signal, interactive = fals
     sections: r.sections, steps: r.steps, diagram: r.diagram, quiz: r.quiz,
     ...(opts.deep ? { stops: r.stops } : {}),
     ...(r.read ? { read: r.read } : {}),
+    ...(r.payload !== undefined ? { payload: r.payload } : {}),
     followUps: r.followUps, provider, providerId,
     ...(failures.length ? { fallbackFrom: failures } : {}),
   });
@@ -184,7 +185,7 @@ async function explain(vscode, context, cfg, request, signal, interactive = fals
         const model = await pickEditorModel(vscode, context, '', interactive);
         if (signal.aborted) return local;
         if (model) {
-          const raw = await runEditorModel(vscode, model, packet, signal, opts.timeoutMs || 45000, opts.round ? 64000 : 32000);
+          const raw = await runEditorModel(vscode, model, packet, signal, opts.timeoutMs || 45000, opts.round ? 100000 : 32000);
           if (signal.aborted) return local;
           if (!raw.ok) return failed;
           const parsed = validate(raw.text);
@@ -214,7 +215,7 @@ async function explain(vscode, context, cfg, request, signal, interactive = fals
     const model = await pickEditorModel(vscode, context, '', interactive);
     if (signal.aborted) return local;
     if (model) {
-      const raw = await runEditorModel(vscode, model, packet, signal, opts.timeoutMs || 45000, opts.round ? 64000 : 32000);
+      const raw = await runEditorModel(vscode, model, packet, signal, opts.timeoutMs || 45000, opts.round ? 100000 : 32000);
       if (signal.aborted) return local;
       if (!raw.ok) return failed;
       const parsed = validate(raw.text);

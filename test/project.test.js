@@ -561,6 +561,130 @@ test('cancel and a newer question both stop the older question before its next r
   assert.deepEqual(h.packets.map(x => /older/.test(x.question) ? 'older' : 'newer'), ['older', 'newer', 'newer']);
 });
 
+const leave = p => p.r.handleWalkthrough({ action: 'setMode', mode: 'inbox' });
+const comeBack = p => p.r.handleWalkthrough({ action: 'setMode', mode: 'explore' });
+
+test('leaving the pane while a walkthrough is written keeps it going, and coming back shows it', async () => {
+  const p = await host();
+  h.replies = [{ read: [{ file: 'src/app.js' }, { file: 'src/load.js' }] }, ANSWER(STOPS)];
+  h.delay = 60;
+  const asked = ask(p, 'How does main get its value?');
+  await until(() => h.packets.length === 1);
+  await leave(p);
+  const n = h.posts.length;
+  await asked;
+  assert.equal(h.packets.length, 2, 'the second round was still sent');
+  assert.deepEqual(h.goto, [], 'the editor is not moved while the reader is elsewhere');
+  assert.ok(h.posts.slice(n).filter(m => m.kind === 'walkthrough').every(m => m.mode === 'inbox'), 'nor is the pane');
+  assert.ok(h.statuses.some(s => /Walkthrough ready/.test(s)));
+  await comeBack(p);
+  assert.equal(p.status(), 'ready');
+  assert.equal(p.view().question, 'How does main get its value?');
+  assert.equal(p.view().location, 'src/app.js:3–5');
+  assert.deepEqual(h.goto, [0]);
+});
+
+test('hiding the whole sidebar while a walkthrough is written loses neither the question nor the answer', async () => {
+  const p = await host(), sent = [], on = {};
+  const view = { visible: true, webview: { postMessage: m => { sent.push(m); return true; }, onDidReceiveMessage: f => { on.msg = f; } }, onDidDispose() {}, onDidChangeVisibility: f => { on.vis = f; } };
+  p.r.sidebar.resolveWebviewView(view);
+  await on.msg({ type: 'ready' });
+  await on.msg({ type: 'walkthrough', action: 'setMode', mode: 'explore' });
+  await on.msg({ type: 'walkthrough', action: 'savePresentation', draftSeq: 1, questionDraft: 'How does main get its value?' });
+  h.replies = [{ read: [{ file: 'src/app.js' }, { file: 'src/load.js' }] }, ANSWER(STOPS)];
+  h.delay = 60;
+  const asked = on.msg({ type: 'walkthrough', action: 'explore', question: 'How does main get its value?', scope: 'project' });
+  await until(() => h.packets.length === 1);
+  view.visible = false; on.vis();
+  await asked;
+  const n = sent.length;
+  view.visible = true; on.vis();
+  await on.msg({ type: 'ready' });
+  const back = sent.slice(n).find(m => m.kind === 'walkthrough');
+  assert.equal(back.mode, 'explore');
+  assert.equal(back.status, 'ready');
+  assert.equal(back.view.location, 'src/app.js:3–5');
+  assert.equal(back.presentation.questionDraft, 'How does main get its value?');
+});
+
+test('leaving a walkthrough part way clears the editor and coming back opens the same stop', async () => {
+  const p = await host();
+  let cleared = 0, started = 0;
+  p.r.runtime.endTour = () => { cleared++; };
+  p.r.runtime.actions.tour.start = () => { started++; };
+  h.replies = [{ read: [{ file: 'src/app.js' }, { file: 'src/load.js' }] }, ANSWER(STOPS)];
+  await ask(p, 'How does main get its value?');
+  await p.r.handleWalkthrough({ action: 'answerStep', delta: 1 });
+  for (const go of [leave, q => q.r.handleWalkthrough({ action: 'resumeReview' })]) {
+    const before = [cleared, started];
+    await go(p);
+    assert.equal(p.r.inExplore(), false);
+    assert.equal(cleared, before[0] + 1);
+    assert.equal(p.r.tourThread, null);
+    await comeBack(p);
+    assert.equal(started, before[1] + 1);
+    assert.equal(p.view().location, 'src/load.js:1–3');
+  }
+});
+
+test('leaving while a stop is being opened does not put it back in the editor', async () => {
+  const p = await host();
+  h.replies = [{ read: [{ file: 'src/app.js' }, { file: 'src/load.js' }] }, ANSWER(STOPS)];
+  await ask(p, 'How does main get its value?');
+  p.r.runtime.actions.goToStep = () => leave(p);
+  await p.r.handleWalkthrough({ action: 'answerStep', delta: 1 });
+  assert.equal(p.r.tourThread, null);
+  assert.equal(p.r.wt.mode, 'inbox');
+});
+
+test('leaving while the files are searched does not pull the reader back', async () => {
+  const p = await host();
+  let found;
+  vs.workspace.findFiles = () => new Promise(r => { found = r; });
+  const asked = p.r.handleWalkthrough({ action: 'explore', question: 'how does load work?' });
+  await until(() => found);
+  await leave(p);
+  found([uri(path.join(p.root, 'src/load.js'))]);
+  h.replies = [ANSWER([])];
+  await asked;
+  vs.workspace.findFiles = async () => [];
+  assert.equal(p.r.wt.mode, 'inbox');
+  assert.equal(h.packets.length, 1);
+});
+
+test('Finish ends the walkthrough and stops what is still being written', async () => {
+  const p = await host();
+  h.replies = [{ read: [{ file: 'src/load.js' }] }, ANSWER(STOPS)];
+  h.delay = 60;
+  const asked = ask(p, 'first question about load');
+  await until(() => h.packets.length === 1);
+  await p.r.handleWalkthrough({ action: 'resumeReview', end: true });
+  await asked;
+  assert.equal(h.packets.length, 1);
+  assert.equal(p.view(), null);
+  assert.equal(p.r.draftRequest, null);
+  h.packets = []; h.delay = 0;
+  h.replies = [{ read: [{ file: 'src/app.js' }, { file: 'src/load.js' }] }, ANSWER(STOPS)];
+  await ask(p, 'How does main get its value?');
+  await p.r.tourNav('end');
+  await comeBack(p);
+  assert.equal(p.view(), null);
+});
+
+test('saving an AI connection in the AI pane does not lose the walkthrough being written', async () => {
+  const p = await host();
+  h.replies = [{ read: [{ file: 'src/app.js' }, { file: 'src/load.js' }] }, ANSWER(STOPS)];
+  h.delay = 60;
+  const asked = ask(p, 'How does main get its value?');
+  await until(() => h.packets.length === 1);
+  await leave(p);
+  await p.r.handleAi({ type: 'ai', action: 'saveOpenAi', endpoint: 'https://api.example.com/v1', model: 'm' });
+  await asked;
+  await comeBack(p);
+  assert.equal(p.status(), 'ready');
+  assert.equal(p.view().location, 'src/app.js:3–5');
+});
+
 test('a question from the user selection keeps the selection as the first evidence in this scope too', async () => {
   const p = await host();
   const text = 'function load() {\n  return 42;\n}';
@@ -611,4 +735,21 @@ test('an HTTP provider gets the round instructions as its system message', async
   await generateWalkthrough({ endpoint: 'https://x.test/v1', model: 'm', request: {}, brief: 'pick files', maxCalls: 1, validate: () => ({ ok: true }),
     fetchFn: async (u, o) => { sent = JSON.parse(o.body); return { status: 200, ok: true, text: async () => '{"choices":[{"message":{"content":"{}"}}]}' }; } });
   assert.equal(sent.messages[0].content, 'pick files');
+});
+
+test('a custom writer gets its instructions and onText on the writing round only, and its data travels with it', async () => {
+  const { root, git } = fixture(), seen = [], onText = () => {};
+  const writer = { instructions: again => `WRITE ${again}`, reply: () => raw => raw, data: { results: 'PROFILE' }, onText, mapBytes: MAP_BYTES, timeoutMs: 1234, progress: 'Telling it' };
+  const replies = [{ status: 'ready', read: [{ file: 'src/load.js' }], providerId: 'editor' }, { status: 'ready', payload: 'done' }];
+  const result = await askProject({ draft: draftFor('how does load work?', root), sources: [{ root, git }], writer, current: () => true, progress() {},
+    ask: async ({ round, timeoutMs }) => { seen.push({ ...round, timeoutMs }); return replies.shift(); } });
+  const [pick, write] = seen;
+  assert.equal(result.payload, 'done');
+  assert.equal(seen.length, 2);
+  assert.doesNotMatch(pick.instructions, /WRITE/);
+  assert.equal(pick.onText, undefined);
+  assert.equal(write.instructions, 'WRITE true');
+  assert.equal(write.onText, onText);
+  assert.equal(write.data.results, 'PROFILE');
+  assert.equal(write.timeoutMs, 1234);
 });

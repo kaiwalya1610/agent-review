@@ -1,4 +1,5 @@
 .DS_Store
+.claude/**
 .git/**
 .gitignore
 .superpowers/**
@@ -6,6 +7,7 @@
 docs/**
 test/**
 walkthrough/**
+!walkthrough/NOTICE
 *.vsix
 *.map
 node_modules/.package-lock.json

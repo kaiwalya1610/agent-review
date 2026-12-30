@@ -37,6 +37,13 @@ process.stdin.on('data', d => stdin += d).on('end', () => {
       if (mode === 'garbage') fs.writeFileSync(argv[oi + 1], 'not json');
       return process.exit(0);
     }
+    if (argv.includes('stream-json')) {
+      // Events as Claude Code writes them, cut inside a three-byte character (which is also inside a line).
+      const events = [{ type: 'system' }, ...[text.slice(0, 5), text.slice(5)].map(t => ({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: t } } })), { type: 'result', is_error: false, result: text }];
+      const all = Buffer.from(events.map(e => JSON.stringify(e) + '\\n').join('')), cut = all.indexOf('\u2615') + 1;
+      process.stdout.write(all.subarray(0, cut));
+      return setTimeout(() => process.stdout.write(all.subarray(cut)), 30);
+    }
     process.stdout.write(mode === 'garbage' ? text : JSON.stringify({ is_error: mode === 'error', result: mode === 'error' ? 'Not logged in' : text }));
   }, Number(process.env.FAKE_DELAY || 0));
 });`;
@@ -89,6 +96,23 @@ test('claude gets the prompt on stdin, in an empty temp folder, without nested-s
   assert.equal(calls()[0].argv[9], 'sonnet');
   reset(); await runCli(findCli('claude', [bin]), packet, sig(), { model: 'opus' });
   assert.equal(calls()[0].argv[9], 'opus');
+});
+
+test('with onText claude streams: the reply is heard as it grows and the final result is returned', async t => {
+  t.after(() => { process.env.FAKE_REPLY = reply; });
+  const cli = findCli('claude', [bin]), whole = 'Tea \u2615 is ready';
+  process.env.FAKE_REPLY = whole;
+  const heard = [];
+  reset();
+  assert.equal(await runCli(cli, packet, sig(), { onText: text => heard.push(text) }), whole);
+  assert.deepEqual(heard, [whole.slice(0, 5), whole]);
+  const [streamed] = calls();
+  reset(); await runCli(cli, packet, sig());
+  const [plain] = calls();
+  const args = format => ['-p', '--safe-mode', '--tools', '', '--strict-mcp-config', '--no-session-persistence', '--output-format', ...format, '--model', 'haiku', '--system-prompt', 'INSTRUCTIONS'];
+  assert.deepEqual(plain.argv, args(['json']));
+  assert.deepEqual(streamed.argv, args(['stream-json', '--verbose', '--include-partial-messages']));
+  reset('big'); await assert.rejects(runCli(cli, packet, sig(), { onText() {} }), /too large/);
 });
 
 test('agy runs in plan mode with sandbox and -p= prompt, optional model, and parses status/response', async () => {

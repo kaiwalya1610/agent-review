@@ -457,6 +457,31 @@ test('empty Inbox opens Explore, preserves typed text across review refresh and 
   assert.match(p.root.textContent, /No agent changes/);
 });
 
+test('a question typed in Ask is still there after a visit to any other pane, and gone once the walkthrough ends', () => {
+  const p = page();
+  p.draw(state({ groups: [] }));
+  const host = (revision, mode, presentation) => p.draw({ kind: 'walkthrough', sessionId: 's1', revision, mode, status: 'local', view: null, presentation });
+  p.clickKey('local|tabExplore'); host(1, 'explore', null);
+  p.type(p.byKey('wt|ask'), 'how does load work');
+  const saved = { sessionId: 's1', draftSeq: 1, questionDraft: 'how does load work', numericDraft: '' };
+  let revision = 1;
+  for (const tab of ['tabInbox', 'tabInsights', 'tabAi']) {
+    p.clickKey(`local|${tab}`); host(++revision, 'inbox', saved); // the host answers every pane change
+    p.clickKey('local|tabExplore'); host(++revision, 'explore', saved);
+    assert.equal(p.byKey('wt|ask').value, 'how does load work', tab);
+  }
+  host(++revision, 'inbox', null);
+  p.clickKey('local|tabExplore');
+  assert.equal(p.byKey('wt|ask').value, '');
+  // A suggestion that was pressed is never saved as typed text, but its walkthrough is still there.
+  host(++revision, 'explore', null);
+  p.clickKey('wt|How are errors handled?');
+  p.clickKey('local|tabInbox');
+  p.draw({ kind: 'walkthrough', sessionId: 's1', revision: ++revision, mode: 'inbox', status: 'waiting', view: { title: 'How are errors handled?' }, presentation: null });
+  p.clickKey('local|tabExplore');
+  assert.equal(p.byKey('wt|ask').value, 'How are errors handled?');
+});
+
 test('Explore isolates keyboard shortcuts from Inbox file and card handlers', () => {
   const p = page();
   p.draw(state({ groups: [{ time: 1, files: [file(), file({ id: 'B', name: 'B.js' })] }] }));
@@ -785,7 +810,7 @@ test('Ask shows a source location and drives the walkthrough before the overview
   p.clickKey('wt|nextStop'); assert.equal(p.sent.at(-1).delta, 1);
   draw(1);
   p.clickKey('wt|prevStop'); assert.equal(p.sent.at(-1).delta, -1);
-  p.clickKey('wt|finish'); assert.equal(p.sent.at(-1).action, 'resumeReview');
+  p.clickKey('wt|finish'); assert.equal(p.sent.at(-1).action, 'resumeReview'); assert.equal(p.sent.at(-1).end, true);
 });
 
 // ---- stay on par: the card reads top to bottom ----
@@ -1026,6 +1051,7 @@ test('the scope control keeps keyboard focus on itself when the pane is redrawn'
 test('every question, follow-up and idea in the Ask pane carries the scope; the old scope sends exactly what it sent before', () => {
   const p = page(); p.draw(state({ groups: [] }));
   wtDraw(p, { view: { title: 'How?', followUps: ['What next?'], cid: 'c1' } });
+  p.byKey('wt|format|tour').onclick();
   const ask = p.byKey('wt|ask'); p.type(ask, 'how does login work?');
   p.byKey('wt|go').onclick();
   const plain = p.sent.at(-1);
@@ -1089,5 +1115,99 @@ test('a question asked from a change card follows the remembered scope', () => {
     assert.equal(p.sent.at(-1).scope, expected);
     p.byKey('local|deeper|0').onclick();
     assert.equal(p.sent.at(-1).scope, expected);
+  }
+});
+
+test('the voice card edits, saves and plays the walkthrough voice', () => {
+  const p = page(); p.draw(state()); p.key('4');
+  const voice = { enabled: true, autoplay: false, engine: 'local', localVoice: '', localVoices: [{ name: 'Samantha', lang: 'en_US' }], model: 'm1', voice: 'v1', hasKey: false, playing: false, speed: 1.1, speeds: [1, 1.5, 2] };
+  const ai = o => ({ kind: 'ai', trusted: true, providers: [], chain: [], voice: { ...voice, ...o } });
+  const choose = (key, value) => { const n = p.byKey(key); n.value = value; n.onchange(); };
+  p.draw(ai());
+  const box = p.byKey('ai|voice|autoplay'); box.checked = true; box.onchange();
+  assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'setVoice', name: 'autoplay', on: true });
+  assert.deepEqual(p.byKey('ai|voice|speed').kids.map(o => o.value), ['1', '1.1', '1.5', '2'], 'a speed typed in settings is listed too');
+  choose('ai|voice|speed', '1.5');
+  assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'setVoiceSpeed', speed: 1.5 });
+  choose('ai|voice|local', 'Samantha');
+  p.draw(ai()); // a late update keeps what is being edited
+  assert.equal(p.byKey('ai|voice|local').value, 'Samantha');
+  p.press(p.byKey('ai|voice|local'), '1');
+  assert.equal(p.byKey('local|tabAi').attrs['aria-selected'], 'true', 'keys typed in a list are not shortcuts');
+  p.clickKey('ai|voice|play');
+  assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'playVoice', engine: 'local', localVoice: 'Samantha', model: 'm1', voice: 'v1', apiKey: '' });
+  p.draw(ai({ playing: true })); p.clickKey('ai|voice|play');
+  assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'stopVoice' });
+
+  p.draw(ai()); choose('ai|voice|engine', 'openrouter');
+  assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'loadVoiceModels' }, 'the list is fetched only once OpenRouter is chosen');
+  const before = p.sent.length;
+  p.clickKey('ai|voice|save');
+  assert.equal(p.sent.length, before, 'nothing is sent without a key');
+  assert.match(p.root.textContent, /Enter an OpenRouter API key first/);
+  p.type(p.byKey('ai|voice|key'), 'sk-or-1'); p.type(p.byKey('ai|voice|model'), 'm2');
+  p.clickKey('ai|voice|save');
+  assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'saveVoice', engine: 'openrouter', localVoice: '', model: 'm2', voice: 'v1', apiKey: 'sk-or-1' });
+  p.draw(ai({ engine: 'openrouter', hasKey: true }));
+  assert.equal(p.byKey('ai|voice|key').value, '', 'the key does not stay on the page');
+  p.clickKey('ai|voice|clearKey');
+  assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'clearVoiceKey' });
+  const models = [{ id: 'g/flash', voices: ['Zephyr', 'Kore'] }, { id: 'm1', voices: ['v1'] }, { id: 'q/none', voices: [] }];
+  p.draw(ai({ engine: 'openrouter', hasKey: true, models }));
+  choose('ai|voice|model', 'g/flash');
+  assert.equal(p.byKey('ai|voice|voice').value, 'Zephyr', 'a new model starts with a voice of its own');
+  choose('ai|voice|voice', 'Kore'); p.clickKey('ai|voice|save');
+  assert.deepEqual([p.sent.at(-1).model, p.sent.at(-1).voice], ['g/flash', 'Kore']);
+  p.draw(ai({ engine: 'openrouter', hasKey: true, models, model: 'g/flash', voice: 'v1' }));
+  assert.match(p.byKey('ai|voice|voice').textContent, /v1 \(not a voice of this model\)/);
+  choose('ai|voice|model', 'q/none');
+  assert.deepEqual([p.byKey('ai|voice|voice').tag, p.byKey('ai|voice|voice').value], ['input', '']);
+  p.clickKey('ai|voice|save');
+  p.draw(ai({ localVoices: [] }));
+  assert.equal(p.byKey('ai|voice|local').tag, 'input', 'without a list the name is typed');
+});
+
+test('the Story or Code tour choice is remembered, and only Story adds a format to the question', () => {
+  const p = page(); p.draw(state({ groups: [] })); wtDraw(p);
+  const ask = q => { p.type(p.byKey('wt|ask'), q); p.byKey('wt|go').onclick(); return p.sent.at(-1); };
+  assert.equal(p.byKey('wt|format|story').attrs['aria-pressed'], 'true');
+  assert.equal(ask('why?').format, 'story');
+  p.byKey('wt|format|tour').onclick();
+  assert.equal(p.win.saved.format, 'tour');
+  assert.ok(!('format' in ask('why?')));
+  assert.equal(p.byKey('wt|attach'), undefined); // results belong to a story
+  const back = page({ format: 'tour' }); back.draw(state({ groups: [] })); wtDraw(back);
+  assert.equal(back.byKey('wt|format|tour').attrs['aria-pressed'], 'true');
+});
+test('attached results show as names that can be removed by position, and more can be added', () => {
+  const p = page(); p.draw(state({ groups: [] })); wtDraw(p, { attachments: ['runs/a.csv', 'runs/b.csv'] });
+  assert.match(p.root.textContent, /runs\/a\.csv.*runs\/b\.csv/);
+  p.byKey('wt|unattach|1').onclick();
+  assert.deepEqual([p.sent.at(-1).action, p.sent.at(-1).index], ['removeResult', 1]);
+  p.byKey('wt|attach').onclick();
+  assert.equal(p.sent.at(-1).action, 'addResults');
+});
+test('a story card opens the story or finishes, and lists the results read', () => {
+  const p = page(); p.draw(state({ groups: [] }));
+  wtDraw(p, { view: { title: 'The till', story: true, explanation: 'Told in its own tab.', resultsRead: ['runs/a.csv', 'runs/b.csv'] } });
+  const list = p.byKey('wt|resultsRead');
+  assert.equal(list.kids[0].textContent, 'Results read (2)');
+  assert.match(list.textContent, /runs\/a\.csv.*runs\/b\.csv/);
+  assert.equal(p.byKey('wt|showStory').textContent, 'Open the story');
+  p.byKey('wt|showStory').onclick();
+  assert.equal(p.sent.at(-1).action, 'showStory');
+  assert.equal(p.byKey('wt|finish').textContent, 'Finish');
+  p.byKey('wt|finish').onclick();
+  assert.deepEqual([p.sent.at(-1).action, p.sent.at(-1).end], ['resumeReview', true]);
+});
+
+test('saved stories and pinned code are listed, and open or delete by id', () => {
+  const p = page(); p.draw(state({ groups: [] }));
+  wtDraw(p, { saved: [{ id: 'abc', title: 'Why five tries', question: 'why five?', made: Date.now() }], view: { title: 'T', story: true, pins: ['a.js:3'] } });
+  for (const [key, action, extra] of [['wt|saved|abc', 'openSaved', { id: 'abc' }], ['wt|unsave|abc', 'deleteSaved', { id: 'abc' }], ['wt|pin|0', 'openPin', { index: 0 }]]) {
+    p.byKey(key).onclick();
+    const m = p.sent.at(-1);
+    assert.equal(m.action, action);
+    for (const k in extra) assert.equal(m[k], extra[k]);
   }
 });

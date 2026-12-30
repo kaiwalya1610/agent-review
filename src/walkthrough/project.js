@@ -223,13 +223,16 @@ const NOT_FOUND = { status: 'local', message: 'Could not find files for that que
 
 // Up to three provider calls: pick files from the map, then answer, or ask once more and answer.
 // ask({ request, round, pin, timeoutMs }) makes one call and returns what explain() returns; null means a newer question or a cancel took over.
-async function askProject({ draft, sources, ask, current, progress }) {
+// writer says what is written. While again is true its reply may also be { read }, to get more files first. data goes along with every call, and onText hears the writing as it comes.
+const WALKTHROUGH = { instructions: projectAnswer, reply: again => (again ? readAnswerOrRequest : raw => readAnswer(raw)), data: {}, mapBytes: MAP_BYTES, timeoutMs: 150_000, progress: 'Writing the walkthrough' };
+async function askProject({ draft, sources, ask, current, progress, writer = WALKTHROUGH }) {
   const { ledger } = draft, question = draft.request.question, used = usedBy(ledger), notRead = [];
+  used.bytes += bytesOf(JSON.stringify(writer.data));
   let n = 0;
   progress('Looking at the file list');
   const files = await listFiles(sources);
   if (!current()) return null;
-  const map = projectMap(files, question).text;
+  const map = projectMap(files, question, writer.mapBytes).text;
 
   // Reads what was asked for, keeps the real lines in the ledger and puts redacted copies in the request.
   async function fetch(picks) {
@@ -245,9 +248,9 @@ async function askProject({ draft, sources, ask, current, progress }) {
     draft.request = { ...draft.request, evidence: [...draft.request.evidence, ...sent] };
     return reads.length;
   }
-  const round = (instructions, validate, pin, timeoutMs) => ask({
+  const round = (instructions, validate, pin, timeoutMs, onText) => ask({
     request: draft.request, pin, timeoutMs,
-    round: { instructions, validate, data: { map, ...(notRead.length ? { notRead: notRead.map(s => redactText(s).text) } : {}) } },
+    round: { instructions, validate, onText, data: { ...writer.data, map, ...(notRead.length ? { notRead: notRead.map(s => redactText(s).text) } : {}) } },
   });
 
   const first = await round(projectPick(LIMITS), readRequest, undefined, 60_000);
@@ -256,17 +259,16 @@ async function askProject({ draft, sources, ask, current, progress }) {
   if (!await fetch(first.read) && !await fetch(await localPicks(question, files)) && !draft.request.evidence.length) return NOT_FOUND;
   if (!current()) return null;
 
-  progress('Writing the walkthrough');
-  let answer = await round(projectAnswer(true), readAnswerOrRequest, first.providerId, 150_000);
+  const write = again => { progress(writer.progress); return round(writer.instructions(again), writer.reply(again), first.providerId, writer.timeoutMs, writer.onText); };
+  let answer = await write(true);
   if (!current()) return null;
   if (answer.status === 'ready' && answer.read) {
     await fetch(answer.read);
     if (!current()) return null;
-    progress('Writing the walkthrough');
-    answer = await round(projectAnswer(false), raw => readAnswer(raw), first.providerId, 150_000);
+    answer = await write(false);
     if (!current()) return null;
   }
   return answer.status === 'ready' ? { ...answer, reads: filesRead(ledger) } : answer;
 }
 
-module.exports = { MAP_BYTES, LIMITS, SKIP_DIRS, listFiles, projectMap, readPicks, newUsed, filesRead, pinFirst, askProject };
+module.exports = { MAP_BYTES, LIMITS, SKIP_DIRS, listFiles, readLines, projectMap, readPicks, newUsed, filesRead, pinFirst, askProject };

@@ -41,6 +41,8 @@ class WalkthroughSession {
     this.view = null;
     this.staleReason = null;
     this.previousView = null; // preserved only while same authorized scope exists
+    this.attachments = []; // paths of result files waiting for a question
+    this.saved = []; // stories kept from before: { id, title, question, made }
 
     this.resume = null;
     this.lastVisibilityCycle = 0;
@@ -475,6 +477,8 @@ class WalkthroughSession {
         statusLabel: this.target.statusLabel || null,
       } : null,
       view: this.view,
+      attachments: this.attachments.map(file => file.split(/[\\/]/).slice(-2).join('/')),
+      saved: this.saved.map(({ id, title, question, made }) => ({ id, title, question, made })),
       resume: this.resume,
       presentation: this.presentation,
       pending: this.pendingRequest && !this.pendingRequest.cancelled ? {

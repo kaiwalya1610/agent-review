@@ -2,7 +2,7 @@
   "name": "vetted",
   "displayName": "Vetted: Review AI Agent Edits Inline",
   "description": "Accept or reject changes made by any coding agent, inside the file, with line-level control, risk insights, and undo/redo.",
-  "version": "0.7.4",
+  "version": "0.8.0",
   "publisher": "kaiwalya1610",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -130,6 +130,58 @@
           "minimum": 0,
           "maximum": 200,
           "description": "Lines of code around the change included in the Why? prompt."
+        },
+        "agentReview.voice.enabled": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Read stories and walkthrough tour stops aloud. In a tour, pause and resume with Ctrl+Alt+P or the Pause link."
+        },
+        "agentReview.voice.autoplay": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Move to the next tour stop when its narration ends."
+        },
+        "agentReview.voice.speed": {
+          "type": "number",
+          "default": 1,
+          "minimum": 0.5,
+          "maximum": 3,
+          "scope": "application",
+          "description": "How fast the tour is read. 1 is the voice's normal speed, 1.5 is one and a half times as fast."
+        },
+        "agentReview.voice.engine": {
+          "type": "string",
+          "enum": [
+            "local",
+            "openrouter"
+          ],
+          "enumDescriptions": [
+            "Your computer's own speech (macOS say, Linux espeak, Windows System.Speech). Nothing leaves the machine.",
+            "An OpenRouter text-to-speech model. Each stop's explanation is sent to OpenRouter, with known secrets removed. Needs a key: run \"Vetted: Set OpenRouter Voice Key\"."
+          ],
+          "default": "local",
+          "scope": "application",
+          "description": "Which voice reads the tour. If OpenRouter fails, the local voice reads instead."
+        },
+        "agentReview.voice.localVoice": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Name of the local voice, for example Samantha on macOS (list them with: say -v '?'). Empty uses the system default."
+        },
+        "agentReview.voice.openRouterModel": {
+          "type": "string",
+          "default": "mistralai/voxtral-mini-tts-2603",
+          "scope": "application",
+          "description": "OpenRouter text-to-speech model, used when the voice engine is openrouter."
+        },
+        "agentReview.voice.openRouterVoice": {
+          "type": "string",
+          "default": "en_paul_neutral",
+          "scope": "application",
+          "description": "Voice of the OpenRouter model. Each model has its own; the AI tab lists them. Empty for a model without voices."
         }
       }
     },
@@ -376,10 +428,31 @@
         "icon": "$(arrow-left)"
       },
       {
+        "command": "agentReview.tourPause",
+        "title": "Pause or Resume Tour",
+        "category": "Vetted",
+        "icon": "$(debug-pause)"
+      },
+      {
         "command": "agentReview.tourEnd",
         "title": "End Tour",
         "category": "Vetted",
         "icon": "$(close)"
+      },
+      {
+        "command": "agentReview.voiceSpeed",
+        "title": "Set Walkthrough Voice Speed",
+        "category": "Vetted"
+      },
+      {
+        "command": "agentReview.addResults",
+        "title": "Add Results to a Story",
+        "category": "Vetted"
+      },
+      {
+        "command": "agentReview.setVoiceKey",
+        "title": "Set OpenRouter Voice Key",
+        "category": "Vetted"
       },
       {
         "command": "agentReview.resetHistory",
@@ -419,6 +492,13 @@
         {
           "command": "agentReview.readHere",
           "when": "false"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "agentReview.addResults",
+          "when": "explorerResourceIsFolder || resourceExtname =~ /^\\.(csv|tsv|json|jsonl|ndjson|txt|log)$/",
+          "group": "7_modification@9"
         }
       ],
       "editor/title": [
@@ -580,6 +660,11 @@
       {
         "command": "agentReview.tourPrevious",
         "key": "ctrl+alt+left",
+        "when": "agentReview.tourActive"
+      },
+      {
+        "command": "agentReview.tourPause",
+        "key": "ctrl+alt+p",
         "when": "agentReview.tourActive"
       },
       {
