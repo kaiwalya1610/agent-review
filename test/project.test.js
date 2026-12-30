@@ -419,7 +419,7 @@ const vs = {
     openTextDocument: async u => {
       h.opened.push(u.fsPath);
       const lines = fs.readFileSync(u.fsPath, 'utf8').split('\n');
-      return { uri: u, version: 1, lineCount: lines.length, lineAt: i => ({ text: lines[i] }) };
+      return { uri: u, version: 1, getText: () => lines.join('\n'), lineCount: lines.length, lineAt: i => ({ text: lines[i] }) };
     },
   },
 };
@@ -752,4 +752,82 @@ test('a custom writer gets its instructions and onText on the writing round only
   assert.equal(write.onText, onText);
   assert.equal(write.data.results, 'PROFILE');
   assert.equal(write.timeoutMs, 1234);
+});
+
+test('2.7: askProject counts previous toward the byte budget and falls back to previous question words when picks fail', async () => {
+  const { root, git } = fixture();
+  const ledger = createLedger();
+  const previous = { question: 'how does load work?', answer: 'x'.repeat(4000) };
+  const built = buildWalkthroughRequest({ mode: 'feature', question: 'why is that?', targets: [], ledger, previous });
+  const draft = { request: built.request, ledger };
+  const m = editorModel([{ read: [{ file: 'missing.js' }] }, ANSWER([])]);
+  const ctl = new AbortController();
+  const result = await askProject({
+    draft, sources: [{ root, git }], current: () => true, progress() {},
+    ask: ({ request: r, round }) => explain(m.vscode, m.context, {}, r, ctl.signal, true, { dirs: [], deep: true, round }),
+  });
+  assert.equal(result.status, 'ready');
+  assert.ok(result.reads.some(r => r.rel === 'src/load.js'), 'fallback localPicks used previous.question');
+  const sent = m.sent.map(x => JSON.parse(x));
+  assert.equal(sent[0].previous.question, 'how does load work?');
+  assert.equal(sent[1].previous.question, 'how does load work?');
+  assert.match(sent[0].instructions, /previous/i);
+  assert.match(sent[1].instructions, /previous/i);
+});
+
+test('3.1: askProject redacts whole file before slicing lines from the middle of a private key while keeping real lines in the ledger', async () => {
+  const { root, git } = fixture();
+  const pem = [
+    'const KEY = `',
+    '-----BEGIN PRIVATE KEY-----',
+    ...Array.from({ length: 12 }, (_, i) => `MIIEvQIBADANBgkqhkiG9w0BAQEFAASC${i}`),
+    '-----END PRIVATE KEY-----`;',
+  ].join('\n') + '\n';
+  put(root, 'src/pem.js', pem);
+  const ledger = createLedger();
+  const draft = { ledger, request: { question: 'what is in pem?', evidence: [], mode: 'feature' } };
+  const m = editorModel([{ read: [{ file: 'src/pem.js', lines: [5, 10] }] }, ANSWER([])]);
+  const ctl = new AbortController();
+  const res = await askProject({
+    draft, sources: [{ root, git }], current: () => true, progress() {},
+    ask: ({ request: r, round }) => explain(m.vscode, m.context, {}, r, ctl.signal, true, { dirs: [], deep: true, round }),
+  });
+  assert.equal(res.status, 'ready');
+  const sentPkt = JSON.parse(m.sent[1]);
+  assert.equal(JSON.stringify(sentPkt).includes('MIIEv'), false);
+  assert.equal(sentPkt.evidence[0].text.split('\n').length, 6);
+  // Ledger keeps the real lines so anchors can still match the editor.
+  assert.match(ledger.all()[0].text, /MIIEvQIBADANBgkqhkiG9w0BAQEFAASC2/);
+});
+
+test('3.4: askProject usedBy and filesRead count only draft.request.evidence, not unsent or clipped ledger lines', async () => {
+  const { root, git } = fixture();
+  const lines = Array.from({ length: 1000 }, (_, i) => `const n${i + 1} = ${i + 1};`).join('\n') + '\n';
+  put(root, 'src/big.js', lines);
+
+  // Case 1: Ledger has 1000 lines, but none were sent in draft.request.evidence.
+  const l1 = createLedger();
+  l1.issue({ kind: 'source', root, rel: 'src/big.js', side: 'new', startLine: 1, endLine: 1000, text: lines.trimEnd() });
+  const d1 = { ledger: l1, request: { question: 'what is around 550?', evidence: [], mode: 'selection' } };
+  const m1 = editorModel([{ read: [{ file: 'src/big.js', lines: [500, 600] }] }, ANSWER([])]);
+  const r1 = await askProject({
+    draft: d1, sources: [{ root, git }], current: () => true, progress() {},
+    ask: ({ request: r, round }) => explain(m1.vscode, m1.context, {}, r, new AbortController().signal, true, { dirs: [], deep: true, round }),
+  });
+  assert.equal(r1.status, 'ready');
+  assert.deepEqual(r1.reads.map(x => x.label), ['src/big.js:500–600']);
+
+  // Case 2: Ledger has 1000 lines, draft.request.evidence only sent clipped 1..400 -> 500..600 can still be read, and reads lists 1..400 + 500..600.
+  const l2 = createLedger();
+  const e1 = l2.issue({ kind: 'source', root, rel: 'src/big.js', side: 'new', startLine: 1, endLine: 1000, text: lines.trimEnd() });
+  const clipped = { ...l2.toPublic()[0], endLine: 400, text: lines.split('\n').slice(0, 400).join('\n') };
+  const d2 = { ledger: l2, request: { question: 'what is around 550?', evidence: [clipped], mode: 'selection' } };
+  const m2 = editorModel([{ read: [{ file: 'src/big.js', lines: [500, 600] }] }, ANSWER([])]);
+  const r2 = await askProject({
+    draft: d2, sources: [{ root, git }], current: () => true, progress() {},
+    ask: ({ request: r, round }) => explain(m2.vscode, m2.context, {}, r, new AbortController().signal, true, { dirs: [], deep: true, round }),
+  });
+  assert.equal(r2.status, 'ready');
+  assert.deepEqual(r2.reads.map(x => x.label), ['src/big.js:1–400', 'src/big.js:500–600']);
+  assert.ok(e1.id);
 });

@@ -33,7 +33,11 @@ function readStops(stops) {
 }
 
 const parseJson = raw => {
-  try { return { ok: true, value: JSON.parse(String(raw || '').trim().replace(/^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$/gi, '')) }; } catch { return { ok: false }; }
+  const s = String(raw || '').trim();
+  try { return { ok: true, value: JSON.parse(s.replace(/^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$/gi, '')) }; } catch {}
+  const from = s.indexOf('{'), to = s.lastIndexOf('}');
+  if (from < 0 || to <= from) return { ok: false };
+  try { return { ok: true, value: JSON.parse(s.slice(from, to + 1)) }; } catch { return { ok: false }; }
 };
 
 // Whole-project scope: the model asks for files of the list it was given. What it names is checked against that list later.

@@ -181,27 +181,35 @@ async function readPicks(picks, files, used) {
     if (!span) { skipped.push(label(pick)); continue; }
     used.files.add(key); used.lines += span.endLine - span.startLine + 1; used.bytes += span.bytes;
     used.spans.set(key, [...(used.spans.get(key) || []), [span.startLine, span.endLine]]);
-    reads.push({ entry, startLine: span.startLine, endLine: span.endLine, text: span.text });
+    // Redact the full file before slicing so the middle of a multi-line secret never slips out.
+    const sentText = redactText(lines.join('\n'), true).text.split('\n').slice(span.startLine - 1, span.endLine).join('\n');
+    reads.push({ entry, startLine: span.startLine, endLine: span.endLine, text: span.text, sentText });
   }
   return { reads, skipped };
 }
 
 // What the question has already put in front of the model counts against the limits.
-function usedBy(ledger) {
+function usedBy(ledger, evidence) {
   const used = newUsed();
+  const sent = new Map(evidence.map(e => [e.id, e]));
   for (const e of ledger.all()) {
-    if (e.kind !== 'source' || !e.rel) continue;
+    const s = sent.get(e.id);
+    if (!s || e.kind !== 'source' || !e.rel) continue;
     const key = `${e.root}\0${e.rel}`;
-    used.files.add(key); used.lines += e.endLine - e.startLine + 1; used.bytes += bytesOf(e.text);
-    if (e.side !== 'old') used.spans.set(key, [...(used.spans.get(key) || []), [e.startLine, e.endLine]]);
+    used.files.add(key); used.lines += s.endLine - s.startLine + 1; used.bytes += bytesOf(s.text);
+    if (e.side !== 'old') used.spans.set(key, [...(used.spans.get(key) || []), [s.startLine, s.endLine]]);
   }
   return used;
 }
 
 // What the model was given, for the list under the answer. Lines of the old side of a change are not in the working file.
-function filesRead(ledger) {
-  return ledger.all().filter(e => e.kind === 'source' && e.rel && e.side !== 'old')
-    .map(e => ({ root: e.root, rel: e.rel, startLine: e.startLine, endLine: e.endLine, label: `${e.rel}:${e.startLine}–${e.endLine}` }));
+function filesRead(ledger, evidence) {
+  const sent = evidence && new Map(evidence.map(e => [e.id, e]));
+  return ledger.all().filter(e => e.kind === 'source' && e.rel && e.side !== 'old' && (!sent || sent.has(e.id)))
+    .map(e => {
+      const s = sent ? sent.get(e.id) : e;
+      return { root: e.root, rel: e.rel, startLine: s.startLine, endLine: s.endLine, label: `${e.rel}:${s.startLine}–${s.endLine}` };
+    });
 }
 
 // The same listed files, matched against the question by the plain local search, when the model picked nothing usable.
@@ -221,18 +229,19 @@ function pinFirst(cfg, pin) {
 
 const NOT_FOUND = { status: 'local', message: 'Could not find files for that question. Try naming a file, a function or a feature.' };
 
-// Up to three provider calls: pick files from the map, then answer, or ask once more and answer.
+// Up to three rounds, each one call, or two over HTTP when the first reply cannot be used: pick files from the map, then answer, or ask once more and answer.
 // ask({ request, round, pin, timeoutMs }) makes one call and returns what explain() returns; null means a newer question or a cancel took over.
 // writer says what is written. While again is true its reply may also be { read }, to get more files first. data goes along with every call, and onText hears the writing as it comes.
 const WALKTHROUGH = { instructions: projectAnswer, reply: again => (again ? readAnswerOrRequest : raw => readAnswer(raw)), data: {}, mapBytes: MAP_BYTES, timeoutMs: 150_000, progress: 'Writing the walkthrough' };
 async function askProject({ draft, sources, ask, current, progress, writer = WALKTHROUGH }) {
-  const { ledger } = draft, question = draft.request.question, used = usedBy(ledger), notRead = [];
-  used.bytes += bytesOf(JSON.stringify(writer.data));
+  const { ledger } = draft, question = draft.request.question, previous = draft.request.previous, used = usedBy(ledger, draft.request.evidence), notRead = [];
+  used.bytes += bytesOf(JSON.stringify(writer.data)) + (previous ? bytesOf(JSON.stringify(previous)) : 0);
   let n = 0;
   progress('Looking at the file list');
   const files = await listFiles(sources);
   if (!current()) return null;
-  const map = projectMap(files, question, writer.mapBytes).text;
+  const query = previous ? `${question} ${previous.question}` : question;
+  const map = projectMap(files, query, writer.mapBytes).text;
 
   // Reads what was asked for, keeps the real lines in the ledger and puts redacted copies in the request.
   async function fetch(picks) {
@@ -240,11 +249,15 @@ async function askProject({ draft, sources, ask, current, progress, writer = WAL
     if (count) progress(`Reading ${count} file${count === 1 ? '' : 's'}`);
     const { reads, skipped } = await readPicks(picks, files, used);
     notRead.push(...skipped);
-    const added = new Set(reads.map(r => ledger.issue({
-      id: `p${++n}`, kind: 'source', root: r.entry.root, rootAlias: r.entry.alias, rel: r.entry.rel, label: r.entry.id,
-      side: 'new', startLine: r.startLine, endLine: r.endLine, text: r.text,
-    }).id));
-    const sent = ledger.toPublic().filter(e => added.has(e.id)).map(e => ({ ...e, text: redactText(e.text, true).text }));
+    const sentText = new Map();
+    for (const r of reads) {
+      const { id } = ledger.issue({
+        id: `p${++n}`, kind: 'source', root: r.entry.root, rootAlias: r.entry.alias, rel: r.entry.rel, label: r.entry.id,
+        side: 'new', startLine: r.startLine, endLine: r.endLine, text: r.text,
+      });
+      sentText.set(id, r.sentText);
+    }
+    const sent = ledger.toPublic().filter(e => sentText.has(e.id)).map(e => ({ ...e, text: sentText.get(e.id) }));
     draft.request = { ...draft.request, evidence: [...draft.request.evidence, ...sent] };
     return reads.length;
   }
@@ -256,7 +269,7 @@ async function askProject({ draft, sources, ask, current, progress, writer = WAL
   const first = await round(projectPick(LIMITS), readRequest, undefined, 60_000);
   if (!current()) return null;
   if (first.status !== 'ready') return first;
-  if (!await fetch(first.read) && !await fetch(await localPicks(question, files)) && !draft.request.evidence.length) return NOT_FOUND;
+  if (!await fetch(first.read) && !await fetch(await localPicks(question, files)) && !(previous && await fetch(await localPicks(query, files))) && !draft.request.evidence.length) return NOT_FOUND;
   if (!current()) return null;
 
   const write = again => { progress(writer.progress); return round(writer.instructions(again), writer.reply(again), first.providerId, writer.timeoutMs, writer.onText); };
@@ -268,7 +281,7 @@ async function askProject({ draft, sources, ask, current, progress, writer = WAL
     answer = await write(false);
     if (!current()) return null;
   }
-  return answer.status === 'ready' ? { ...answer, reads: filesRead(ledger) } : answer;
+  return answer.status === 'ready' ? { ...answer, reads: filesRead(ledger, draft.request.evidence) } : answer;
 }
 
 module.exports = { MAP_BYTES, LIMITS, SKIP_DIRS, listFiles, readLines, projectMap, readPicks, newUsed, filesRead, pinFirst, askProject };

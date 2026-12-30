@@ -407,10 +407,9 @@ test('a false from the first provider ends the chain', async t => {
   assert.equal(fetch.mock.callCount(), 1);
   assert.equal(sent.length, 0);
   const { messages } = JSON.parse(fetch.mock.calls[0].arguments[1].body);
-  assert.match(messages[0].content, /empty result/);
+  assert.ok(messages[0].content.includes(NEGATIVE));
   const packet = JSON.parse(messages[1].content);
-  assert.deepEqual(Object.keys(packet), ['instructions', 'question', 'evidence']);
-  assert.ok(packet.instructions.includes(NEGATIVE));
+  assert.deepEqual(Object.keys(packet), ['question', 'evidence']);
 });
 
 test('a failed first provider falls back and the second false stops there', async t => {
@@ -449,4 +448,122 @@ test('every legacy and saved route returns the same mapping for a false and a tr
     for (const raw of [local.sent[0], JSON.parse(fetch.mock.calls[0].arguments[1].body).messages[1].content, cli.runs()[0].stdin]) assert.match(raw, /Does this edit need explanation/);
     fetch.mock.restore();
   }
+});
+
+test('1.6 & 1.7: testProvider and explain preserve full provider errors, redact keys, and carry permanent failure marks', async t => {
+  const { testProvider } = require('../src/explain/automatic');
+  const { vscode } = editor(false);
+  vscode.lm = undefined;
+  const key = 'or-key-secret-99999';
+  const ctx = { secrets: { get: async () => key } };
+  const cfg = { ...endpoint, chain: ['openai'], model: 'openai/gpt-nope' };
+
+  // testProvider surfaces HTTP 400 provider error message and redacts API key.
+  const ping400 = await testProvider(vscode, ctx, 'openai', cfg, new AbortController().signal, {
+    fetchFn: async () => ({ status: 400, ok: false, text: async () => JSON.stringify({ error: { message: `openai/gpt-nope is not a valid model ID (${key})` } }) }),
+  });
+  assert.equal(ping400.ok, false);
+  assert.match(ping400.error, /^HTTP 400: openai\/gpt-nope is not a valid model ID/);
+  assert.equal(ping400.error.includes(key), false);
+
+  // testProvider surfaces HTTP 200 error body and choices[0].error.
+  const ping200Err = await testProvider(vscode, ctx, 'openai', cfg, new AbortController().signal, {
+    fetchFn: async () => ({ status: 200, ok: true, text: async () => JSON.stringify({ error: { message: 'No credits left', code: 402 } }) }),
+  });
+  assert.equal(ping200Err.ok, false);
+  assert.equal(ping200Err.error, 'No credits left');
+
+  const pingChoiceErr = await testProvider(vscode, ctx, 'openai', cfg, new AbortController().signal, {
+    fetchFn: async () => ({ status: 200, ok: true, text: async () => JSON.stringify({ choices: [{ finish_reason: 'error', error: { message: 'Model failed' } }] }) }),
+  });
+  assert.equal(pingChoiceErr.ok, false);
+  assert.equal(pingChoiceErr.error, 'Model failed');
+
+  // explain carries permanent mark on attempts and does not truncate 160-char provider message or thinking cut-off message.
+  const longMsg = 'openai/gpt-nope is not a valid model ID; available models are listed at openrouter.ai/models and require an exact slug matching your account tier';
+  const fetch = t.mock.method(globalThis, 'fetch', async () => ({
+    status: 400, ok: false, text: async () => JSON.stringify({ error: { message: longMsg } }),
+  }));
+  const err400 = await call(vscode, cfg, ctx);
+  assert.equal(err400.status, 'error');
+  assert.equal(err400.attempts[0].permanent, true);
+  assert.ok(err400.message.includes(longMsg), `expected full error, got: ${err400.message}`);
+  fetch.mock.restore();
+
+  const fetchLen = t.mock.method(globalThis, 'fetch', async () => ({
+    status: 200, ok: true,
+    text: async () => JSON.stringify({ choices: [{ finish_reason: 'length', message: { content: '{' } }], usage: { completion_tokens: 4000, completion_tokens_details: { reasoning_tokens: 3500 } } }),
+  }));
+  const errLen = await call(vscode, cfg, ctx);
+  assert.equal(errLen.status, 'error');
+  assert.equal(errLen.attempts[0].permanent, true);
+  assert.match(errLen.message, /ran out of room before it finished.*thinking/i);
+  fetchLen.mock.restore();
+});
+
+test('1.8: readAnswer and readRequest parse JSON preceded by text or wrapped in an inner fence', () => {
+  const { readRequest } = require('../src/explain/answer');
+  const prefaced = `Here is the walkthrough:\n${answer}`;
+  assert.equal(readAnswer(prefaced, true).ok, true);
+  const fencedAfter = `Sure, here you go:\n\`\`\`json\n${answer}\n\`\`\`\nLet me know if you need more.`;
+  assert.equal(readAnswer(fencedAfter, true).ok, true);
+  const reqAfter = 'I need one file:\n```json\n{"read":[{"file":"src/a.js"}]}\n```';
+  assert.deepEqual(readRequest(reqAfter), { ok: true, read: [{ file: 'src/a.js', lines: undefined, symbol: undefined }] });
+});
+
+test('2.7: explain carries redacted previous and its instruction note across editor, HTTP and CLI providers', async t => {
+  const prevReq = {
+    ...request,
+    previous: { question: 'Why sk-1234567890abcdefghijklmnop?', answer: 'It checks password = "hunter2hunter2". ' + 'x'.repeat(5000) },
+  };
+  // Editor path
+  const ed = editor(true, JSON.stringify({ sections: JSON.parse(answer).sections, steps: [] }));
+  await ed.run(prevReq, true, true);
+  const edPacket = JSON.parse(ed.sent[0]);
+  assert.ok(edPacket.previous);
+  assert.equal(edPacket.previous.answer.length, 4000);
+  assert.equal(JSON.stringify(edPacket.previous).includes('sk-1234567890'), false);
+  assert.equal(JSON.stringify(edPacket.previous).includes('hunter2hunter2'), false);
+  assert.match(edPacket.instructions, /previous/i);
+
+  // HTTP path
+  const fetch = t.mock.method(globalThis, 'fetch', httpReply(JSON.stringify({ sections: JSON.parse(answer).sections, steps: [] })));
+  await explain(ed.vscode, {}, { ...endpoint, chain: ['openai'] }, prevReq, new AbortController().signal, true, { ...noCli, deep: true });
+  const httpBody = JSON.parse(fetch.mock.calls[0].arguments[1].body);
+  assert.match(httpBody.messages[0].content, /previous/i);
+  const httpUser = JSON.parse(httpBody.messages[1].content);
+  assert.equal(httpUser.previous.answer.length, 4000);
+  assert.equal(JSON.stringify(httpUser.previous).includes('hunter2hunter2'), false);
+  fetch.mock.restore();
+
+  // CLI path (claude passes instructions in --system-prompt and packet data on stdin)
+  const cli = withCli(JSON.stringify({ sections: JSON.parse(answer).sections, steps: [] }), 'claude');
+  await cli.run(prevReq, true, true);
+  const run = cli.runs()[0];
+  const cliPacket = JSON.parse(run.stdin);
+  assert.equal(cliPacket.previous.answer.length, 4000);
+  assert.equal(JSON.stringify(cliPacket.previous).includes('hunter2hunter2'), false);
+  assert.match(run.argv[run.argv.indexOf('--system-prompt') + 1], /previous/i);
+
+  // Without previous: no previous key and no note in instructions.
+  const plainEd = editor(true, JSON.stringify({ sections: JSON.parse(answer).sections, steps: [] }));
+  await plainEd.run(request, true, true);
+  const plainPacket = JSON.parse(plainEd.sent[0]);
+  assert.equal('previous' in plainPacket, false);
+  assert.doesNotMatch(plainPacket.instructions, /"previous"/);
+});
+
+test('a script the reader of it cannot use is asked for once more over HTTP; a page and an ordinary answer are not', async t => {
+  const { vscode } = editor(false);
+  const cfg = { ...endpoint, chain: ['openai'] }, ctx = { secrets: { get: async () => '' } };
+  const replies = ['{"title": "cut', '{"ok":true}'], sent = [];
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, o) => { sent.push(JSON.parse(o.body).messages[1].content); return httpReply(replies[sent.length - 1])(); });
+  const validate = raw => (raw === '{"ok":true}' ? { ok: true, payload: raw } : { ok: false, error: 'the story was not valid JSON' });
+  const ask = round => call(vscode, cfg, ctx, { ...noCli, deep: true, round: { instructions: 'tell it', validate, ...round } });
+  assert.equal((await ask({ repair: true })).status, 'ready');
+  assert.equal(sent.length, 2);
+  assert.match(sent[1], /the story was not valid JSON/);
+  fetch.mock.resetCalls(); sent.length = 0;
+  assert.equal((await ask({})).status, 'error');
+  assert.equal(sent.length, 1);
 });

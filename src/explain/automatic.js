@@ -1,5 +1,5 @@
 'use strict';
-const { buildWalkthroughRequest, generateWalkthrough, validateEndpointUrl, SECRET_FILE, redactText } = require('../walkthrough/agent');
+const { buildWalkthroughRequest, generateWalkthrough, validateEndpointUrl, readReply, messageText, SECRET_FILE, redactText, PREVIOUS_NOTE, cleanPrevious } = require('../walkthrough/agent');
 const { captureHunkTarget, createLedger, isSafeRel } = require('../walkthrough/evidence');
 const { findCli, findAllClis, runCli } = require('./cli');
 const { readAnswer } = require('./answer');
@@ -35,7 +35,7 @@ function endpointScope(cfg, roots) {
   return endpointScopeFor(cfg.endpoint, cfg.model, roots);
 }
 
-const shortErr = (msg, fallback = 'failed') => String(msg || fallback).trim().replace(/\s+/g, ' ').slice(0, 120) || fallback;
+const shortErr = (msg, fallback = 'failed') => String(msg || fallback).trim().replace(/\s+/g, ' ').slice(0, 200) || fallback;
 
 function formatFailures(failures) {
   if (!failures.length) return 'AI could not explain this code. Try again, or check the AI tab.';
@@ -81,9 +81,9 @@ async function runOneProvider(id, { vscode, context, cfg, packet, validate, sign
     if (!cfg.authorized) return { ok: false, skipped: true, error: 'workspace access not authorized' };
     const apiKey = await context.secrets?.get('agentReview.key:' + cfg.endpoint);
     if (signal.aborted) return { ok: false, aborted: true };
-    const res = await generateWalkthrough({ endpoint: cfg.endpoint, model: cfg.model, apiKey, request: packet, signal, validate, maxCalls: 1, timeoutMs: opts.timeoutMs, brief: opts.round?.instructions });
+    const res = await generateWalkthrough({ endpoint: cfg.endpoint, model: cfg.model, apiKey, request: packet, signal, validate, maxCalls: opts.round?.repair ? 2 : 1, timeoutMs: opts.timeoutMs, brief: opts.round?.instructions });
     if (signal.aborted) return { ok: false, aborted: true };
-    if (!res.ok) return { ok: false, error: shortErr(res.error, 'request failed') };
+    if (!res.ok) return { ok: false, error: shortErr(res.error, 'request failed'), ...(res.permanent ? { permanent: true } : {}) };
     return { ok: true, result: res, provider: cfg.model || PROVIDER_META.openai.label };
   }
 
@@ -132,9 +132,12 @@ async function explain(vscode, context, cfg, request, signal, interactive = fals
   const classify = request.mode === 'change' && !opts.deep;
   // Wrapped because the HTTP client also passes its request and ledger to the validator.
   const validate = opts.round ? opts.round.validate : raw => readAnswer(raw, classify);
+  const prev = cleanPrevious(request.previous)?.previous;
+  const baseInstructions = opts.round ? opts.round.instructions : buildInstructions(request.mode, opts.deep, classify);
   const packet = {
-    instructions: opts.round ? opts.round.instructions : buildInstructions(request.mode, opts.deep, classify),
+    instructions: prev ? `${baseInstructions}\n${PREVIOUS_NOTE}` : baseInstructions,
     question: redactText(request.question).text,
+    ...(prev ? { previous: prev } : {}),
     ...opts.round?.data,
     evidence,
   };
@@ -168,10 +171,11 @@ async function explain(vscode, context, cfg, request, signal, interactive = fals
           }
           if (step.aborted || signal.aborted) return local;
           if (step.ok) return ready(step.result, step.provider, id, failures);
+          const mark = step.permanent ? { permanent: true } : {};
           if (!step.skipped || cfg.chain.length === 1) {
-            failures.push({ id, label, error: step.error || 'unavailable' });
+            failures.push({ id, label, error: step.error || 'unavailable', ...mark });
           } else {
-            failures.push({ id, label, error: step.error || 'unavailable', skipped: true });
+            failures.push({ id, label, error: step.error || 'unavailable', skipped: true, ...mark });
           }
         }
         if (failures.every(f => f.skipped)) {
@@ -274,10 +278,9 @@ async function testProvider(vscode, context, id, cfg, signal, opts = {}) {
         signal: ac.signal,
       });
       if (res.status >= 300 && res.status < 400) return done(false, { error: 'Endpoint redirect rejected' });
-      if (!res.ok) return done(false, { error: `HTTP ${res.status}` });
-      const body = JSON.parse(await res.text());
-      const content = body?.choices?.[0]?.message?.content;
-      if (typeof content !== 'string' || !content.trim()) return done(false, { error: 'Empty response' });
+      const { body, error } = await readReply(res, apiKey);
+      if (error) return done(false, { error });
+      if (!messageText(body.choices?.[0]?.message?.content)?.trim()) return done(false, { error: 'Empty response' });
       return done(true, { detail: cfg.model });
     } catch (e) {
       return done(false, { error: ac.signal.aborted ? (signal?.aborted ? 'Cancelled' : 'Timed out') : shortErr(e?.message, 'Connection failed') });
