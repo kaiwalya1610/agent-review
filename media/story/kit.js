@@ -8,8 +8,9 @@
   const still = () => boot.reduced || matchMedia('(prefers-reduced-motion: reduce)').matches;
   const clean = v => String(v ?? '').slice(0, 300);
 
-  window.addEventListener('error', e => post('broke', { error: clean(e.message) + (e.lineno ? ` (line ${e.lineno})` : '') }));
-  window.addEventListener('unhandledrejection', e => post('broke', { error: clean(e.reason?.message || e.reason) }));
+  let drawn = false;
+  window.addEventListener('error', e => post('broke', { error: clean(e.message) + (e.lineno ? ` (line ${e.lineno})` : ''), drawn }));
+  window.addEventListener('unhandledrejection', e => post('broke', { error: clean(e.reason?.message || e.reason), drawn }));
 
   // ---- The lock ----
   // The policy of the page stops every request, but it does not cover WebRTC, and a nested frame would bring a new copy of
@@ -128,7 +129,8 @@
 
   // ---- Real data and real code: the only source of real numbers ----
   const missing = (what, id, have) => new Error(`There is no ${what} "${id}". Available: ${Object.keys(have).join(', ') || 'none'}`);
-  const asDate = v => (typeof v === 'number' ? new Date(v < 1e11 ? v * 1000 : v) : new Date(String(v).replace(' ', 'T')));
+  // A day alone means that day here. Without a time it would be read as midnight in London, the evening before in New York.
+  const asDate = v => (typeof v === 'number' ? new Date(v < 1e11 ? v * 1000 : v) : new Date(/^\d{4}-\d\d-\d\d$/.test(v) ? `${v}T00:00` : String(v).replace(' ', 'T')));
   function data(id) {
     const d = boot.data[id];
     if (!d) throw missing('data', id, boot.data);
@@ -144,16 +146,19 @@
 
   const TOKENS = /(\/\/.*$|#.*$|\/\*.*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\b(\d[\d_.]*(?:e[+-]?\d+)?)\b|\b(const|let|var|function|return|if|else|elif|for|while|in|of|not|and|or|is|def|class|import|from|export|async|await|try|except|catch|finally|raise|throw|new|with|as|lambda|yield|break|continue|pass|func|fn|pub|use|struct|impl|match|type|interface|enum|public|private|static|void|None|True|False|null|nil|true|false|self|this)\b/g;
   function tint(li, text) {
+    const code = document.createElement('span');
     let last = 0;
     for (const m of text.matchAll(TOKENS)) {
-      li.append(text.slice(last, m.index));
+      if (m.index > last) code.append(text.slice(last, m.index));
       const i = document.createElement('i');
       i.className = m[1] ? (/^["'`]/.test(m[1]) ? 's' : 'c') : m[2] ? 'n' : 'k';
       i.textContent = m[0];
-      li.append(i);
+      code.append(i);
       last = m.index + m[0].length;
     }
-    li.append(text.slice(last) || (last ? '' : ' '));
+    const tail = text.slice(last) || (last ? '' : ' ');
+    if (tail) code.append(tail);
+    li.append(code);
   }
   // <real-code ref="e1" lines="10-24" focus="1:12-13 2:18"></real-code>
   class RealCode extends HTMLElement {
@@ -283,6 +288,7 @@
       return { f, div, span, size };
     }
     const label = (g, x, y, w, h, text, o) => words(g, x + 10, y + 6, w - 20, h - 12, text, o);
+    const shape = (text, o) => (text && typeof text === 'object' ? [null, text] : [text, o || {}]);
 
     const pen = {
       svg,
@@ -290,9 +296,9 @@
       path: (d, o = {}) => item({ x: 0, y: 0, w: 0, h: 0 }, o, g => g.append(rc.path(d, look(o)))),
       curve: (pts, o = {}) => item(span(pts), o, g => g.append(rc.curve(pts, look(o)))),
       poly: (pts, o = {}) => item(span(pts), o, g => g.append(rc.polygon(pts, look(o)))),
-      box: (x, y, w, h, text, o = {}) => item({ x, y, w, h }, { name: text, ...o }, g => { g.classList.add('shape'); g.append(under(rc.rectangle(x, y, w, h, look(o)), o)); label(g, x, y, w, h, text, o); }),
-      oval: (cx, cy, w, h, text, o = {}) => item({ x: cx - w / 2, y: cy - h / 2, w, h }, { name: text, ...o }, g => { g.classList.add('shape'); g.append(under(rc.ellipse(cx, cy, w, h, look(o)), o)); label(g, cx - w * .39, cy - h * .37, w * .78, h * .74, text, o); }),
-      diamond: (cx, cy, w, h, text, o = {}) => item({ x: cx - w / 2, y: cy - h / 2, w, h, diamond: true }, { name: text, ...o }, g => { g.classList.add('shape'); g.append(under(rc.polygon([[cx, cy - h / 2], [cx + w / 2, cy], [cx, cy + h / 2], [cx - w / 2, cy]], look(o)), o)); label(g, cx - w * .3, cy - h * .3, w * .6, h * .6, text, o); }),
+      box: (x, y, w, h, t, o) => { const [text, opt] = shape(t, o); return item({ x, y, w, h }, { name: text, ...opt }, g => { g.classList.add('shape'); g.append(under(rc.rectangle(x, y, w, h, look(opt)), opt)); label(g, x, y, w, h, text, opt); }); },
+      oval: (cx, cy, w, h, t, o) => { const [text, opt] = shape(t, o); return item({ x: cx - w / 2, y: cy - h / 2, w, h }, { name: text, ...opt }, g => { g.classList.add('shape'); g.append(under(rc.ellipse(cx, cy, w, h, look(opt)), opt)); label(g, cx - w * .39, cy - h * .37, w * .78, h * .74, text, opt); }); },
+      diamond: (cx, cy, w, h, t, o) => { const [text, opt] = shape(t, o); return item({ x: cx - w / 2, y: cy - h / 2, w, h, diamond: true }, { name: text, ...opt }, g => { g.classList.add('shape'); g.append(under(rc.polygon([[cx, cy - h / 2], [cx + w / 2, cy], [cx, cy + h / 2], [cx - w / 2, cy]], look(opt)), opt)); label(g, cx - w * .3, cy - h * .3, w * .6, h * .6, text, opt); }); },
       // x, y is the top left corner. With no width the line does not wrap.
       text(x, y, text, o = {}) {
         const opts = { align: 'left', top: true, words: true, size: 24, oneLine: !o.w, ...o }, box = { x, y, w: o.w || W, h: o.h || H };
@@ -401,6 +407,7 @@
       if (o.fill && !o.solid) for (const p of node.querySelectorAll('path')) if (p.getAttribute('fill') === 'none' && p.getAttribute('stroke') === paint(o.fill)) p.style.opacity = o.shade ?? .42;
       return node;
     }
+    pen.rect = pen.box;
     return pen;
   }
 
@@ -632,9 +639,9 @@
     delete CustomElementRegistry.prototype.define; // a class made from an iframe would be one more way to get one
     const drawing = JSON.parse(document.getElementById('drawing').textContent);
     for (const s of [...document.scripts]) s.remove(); // their tags carry the nonce
-    for (const code of drawing) {
+    if (drawing.length) {
       const s = document.createElement('script');
-      apply(setNonce, s, [NONCE]); s.textContent = running = code; running = null;
+      apply(setNonce, s, [NONCE]); s.textContent = running = `(function () {${drawing.join('\n;\n')}\n})()`; running = null;
       document.body.append(s);
     }
     for (const fn of waiting) fn.call(window, new Event('load'));
@@ -643,7 +650,8 @@
     new MutationObserver(all => new Set(all.map(m => (m.target.nodeType === 3 ? m.target.parentElement : m.target))).forEach(n => n?.isConnected && snug(n))).observe(page, { childList: true, characterData: true, subtree: true });
     mounted = true;
     goTo(beat, true);
-    if (!inked()) return post('broke', { error: 'The page is empty: nothing was drawn.' });
+    if (!inked()) return post('broke', { error: 'The page is empty: nothing was drawn.', drawn });
     post('up', reach());
+    drawn = true;
   });
 })();

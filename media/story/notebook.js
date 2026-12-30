@@ -8,7 +8,7 @@
   const NONCE = document.currentScript.nonce, NS = 'http://www.w3.org/2000/svg';
   const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  let kit = null, story = null, scenes = [], at = { s: 0, b: 0 }, begun = false, playing = false, over = false;
+  let kit = null, story = null, scenes = [], at = { s: 0, b: 0 }, begun = false, playing = false, over = false, beatDone = false;
   let voice = { on: true, rate: 1, rates: [1], label: '' }, track = null, waitingFor = null, held = null;
   let answer = null, early = false; // the answer page still to be opened; whether the reader did what a beat asks for before it was said
   let pinned = false; // the lines on the page are pinned in the file
@@ -60,11 +60,11 @@
   const remove = f => { if (f) { clearTimeout(f.late); f.frame.remove(); remove(f.old); } };
   const drop = id => { remove(frames.get(id)); frames.delete(id); };
   const tell = (f, kitMessage) => f.frame.contentWindow?.postMessage({ kit: kitMessage }, '*');
-  function broke(f, error) {
+  function broke(f, error, drawn = false) {
     clearTimeout(f.late);
     if (f.told) return;
     f.told = true;
-    post({ type: 'broke', scene: f.sc.id, error: String(error).slice(0, 300) });
+    post({ type: 'broke', scene: f.sc.id, error: String(error).slice(0, 300), drawn: !!(drawn || f.up) });
   }
   // The page here, the one before and the two after stay ready. The rest are put away and can be built again.
   function keepNear() {
@@ -74,6 +74,8 @@
     const sc = scene(), top = frames.get(sc.id), f = top?.up ? top : top?.old, sheet = $('sheet'), ready = !!f || undrawn.has(sc.id);
     for (const g of frames.values()) for (const x of [g, g.old]) x?.frame.classList.toggle('here', x === f);
     $('cover').hidden = !sc.cover; $('wait').hidden = !!(sc.cover || ready);
+    $('failed').hidden = !(!sc.cover && ready && sc.failed);
+    $('failedText').textContent = sc.failed ? `This page could not be drawn. ${sc.failed}` : '';
     $('scribbles').style.display = sc.cover || !ready ? 'none' : '';
     if (sc.cover) return coverAt();
     if (!ready) return showWait(sc);
@@ -118,18 +120,45 @@
 
   // ---- Voice: three kinds of track with the same four calls ----
   const lengthOf = text => Math.max(1.6, text.length / 14.5);
-  function fileTrack(clip, onEnd) {
+  function fileTrack(clip, onEnd, onFail) {
     const a = new Audio(clip.url);
-    a.playbackRate = voice.rate; a.onended = onEnd;
-    return { play: () => a.play().catch(e => { if (e.name === 'NotAllowedError') pause(); }), pause: () => a.pause(), stop: () => { a.onended = null; a.pause(); }, rate: r => { a.playbackRate = r; },
-      seek: t => { a.currentTime = t; }, now: () => a.currentTime, length: () => (Number.isFinite(a.duration) ? a.duration : 1) };
+    let pending = null, active = true;
+    const applySeek = () => {
+      if (pending == null || !Number.isFinite(a.duration)) return;
+      a.currentTime = pending * a.duration;
+      pending = null;
+    };
+    const fail = () => {
+      if (!active) return;
+      active = false;
+      const share = pending;
+      pending = null;
+      a.onended = a.onloadedmetadata = a.onerror = null;
+      a.pause();
+      onFail?.(share);
+    };
+    a.playbackRate = voice.rate; a.onended = onEnd; a.onloadedmetadata = applySeek; a.onerror = fail;
+    return {
+      play: () => Promise.resolve(a.play()).catch(e => {
+        if (!active) return;
+        if (e?.name === 'NotAllowedError') return pause();
+        if (e?.name === 'AbortError') return;
+        fail();
+      }),
+      pause: () => a.pause(),
+      stop: () => { active = false; pending = null; a.onended = a.onloadedmetadata = a.onerror = null; a.pause(); },
+      rate: r => { a.playbackRate = r; },
+      seek: share => { pending = share; if (Number.isFinite(a.duration)) applySeek(); },
+      now: () => a.currentTime,
+      length: () => (Number.isFinite(a.duration) ? a.duration : 1),
+    };
   }
   function quietTrack(text, onEnd) {
-    let spent = 0, since = 0, timer = null;
-    const len = lengthOf(text), now = () => Math.min(len, spent + (since ? (performance.now() - since) / 1000 * voice.rate : 0));
-    const halt = () => { spent = now(); since = 0; clearTimeout(timer); };
-    const go = () => { halt(); since = performance.now(); timer = setTimeout(onEnd, (len - spent) * 1000 / voice.rate); };
-    return { play: go, pause: halt, stop: halt, rate: () => { if (since) go(); }, seek: t => { const on = !!since; halt(); spent = t; if (on) go(); }, now, length: () => len };
+    let spent = 0, since = null, timer = null, speed = voice.rate;
+    const len = lengthOf(text), now = () => Math.min(len, spent + (since != null ? (performance.now() - since) / 1000 * speed : 0));
+    const halt = () => { spent = now(); since = null; clearTimeout(timer); };
+    const go = () => { halt(); since = performance.now(); timer = setTimeout(onEnd, (len - spent) * 1000 / speed); };
+    return { play: go, pause: halt, stop: halt, rate: r => { const on = since != null; halt(); speed = r; if (on) go(); }, seek: share => { const on = since != null; halt(); spent = share * len; if (on) go(); }, now, length: () => len };
   }
   function browserTrack(text, onEnd) {
     let from = 0, said = 0, u = null;
@@ -143,17 +172,26 @@
     };
     const len = lengthOf(text);
     return { play: say, pause: () => { u = null; from = text.lastIndexOf(' ', said) + 1; speechSynthesis.cancel(); }, stop: () => { u = null; speechSynthesis.cancel(); }, rate: () => {},
-      seek: t => { from = said = text.lastIndexOf(' ', Math.round(t / len * text.length)) + 1; if (playing) say(); }, now: () => said / text.length * len, length: () => len };
+      seek: share => { from = said = text.lastIndexOf(' ', Math.round(share * text.length)) + 1; if (playing) say(); }, now: () => said / text.length * len, length: () => len };
   }
   function startTrack() {
     stopTrack();
+    beatDone = false;
     const sc = scene(), b = beat(), key = keyOf(sc, at.b);
     if (!b || !playing || $('wait').hidden === false) return;
     const ended = () => { track = null; beatOver(); };
+    const fallback = share => {
+      if (scene() !== sc || beat() !== b) return;
+      track = null;
+      if (!playing) return;
+      track = quietTrack(b.say, ended);
+      if (share != null) track.seek(share);
+      track.play();
+    };
     if (!voice.on) track = quietTrack(b.say, ended);
     else {
       const clip = clips.get(key);
-      if (clip?.url) track = fileTrack(clip, ended);
+      if (clip?.url) track = fileTrack(clip, ended, fallback);
       else if (clip) track = window.speechSynthesis?.getVoices().length ? browserTrack(b.say, ended) : quietTrack(b.say, ended);
       else {
         // The words and the drawing are already up. If the clip is not here soon, read at a quiet pace instead.
@@ -170,12 +208,12 @@
   function go(s, b, { instant = false } = {}) {
     if (!scenes[s]) return;
     const back = s < at.s || (s === at.s && b < at.b), turned = s !== at.s;
-    over = early = false;
+    over = early = beatDone = false;
     at = { s, b: Math.max(0, Math.min(b, scenes[s].beats.length - 1)) };
     if (answer && (scene().id === answer.id) !== !!answer.opened) answer = null; // left again, or come to by reading on
     if (!pending && (!answer || answer.opened)) $('reply').replaceChildren();
     stopTrack();
-    if (turned) showPin('');
+    if (turned) { showPin(''); setCircled(''); }
     $('turn').replaceChildren();
     keepNear();
     showPage(instant || back, back);
@@ -213,6 +251,7 @@
   }
   function beatOver() {
     const b = beat();
+    beatDone = true;
     light(Infinity); timeline();
     if (b.wait && !early) {
       playing = false; controls(); showTry(b.wait);
@@ -229,7 +268,7 @@
     $('turn').replaceChildren(el('span', 'try', text), next);
   }
   function finish() {
-    playing = false; over = true; stopTrack(); controls();
+    playing = false; over = true; stopTrack(); controls(); timeline();
     const again = el('button', '', 'From the top');
     again.onclick = fromTheTop;
     $('turn').replaceChildren(el('span', 'hint', story.ideas.length ? 'That is the story, and it is saved. Pull on another thread:' : 'That is the story, and it is saved.'), ...story.ideas.map(q => {
@@ -268,7 +307,13 @@
       if (!p.trim()) return document.createTextNode(p);
       const w = el('span', 'w', p);
       w.title = 'Hear it from here';
-      w.onclick = () => { if (!track) { playing = true; startTrack(); } track?.seek(timeOf(start, text)); if (!playing) play(); };
+      w.onclick = () => {
+        const share = start / Math.max(1, text.length);
+        over = false;
+        if (!playing) play();
+        else if (!track) startTrack();
+        track?.seek(share);
+      };
       words.push({ w, start });
       return w;
     }));
@@ -276,7 +321,6 @@
     if (!voice.on && !playing) light(Infinity);
   }
   // Speech runs at an even pace, so a word's place in the text is its place in time.
-  const timeOf = (char, text) => char / Math.max(1, text.length) * (track?.length() || 1);
   function light(seconds) {
     const share = seconds === Infinity ? Infinity : seconds / (track?.length() || 1) * (beat()?.say || '').length;
     const done = words.filter(w => w.start <= share).length;
@@ -317,7 +361,7 @@
   function timeline() {
     const svg = $('line').querySelector('svg');
     if (!svg || !geo?.spans[at.s]) return;
-    const sp = geo.spans[at.s], part = track ? Math.min(1, track.now() / Math.max(.1, track.length())) : over ? 1 : 0;
+    const sp = geo.spans[at.s], part = track ? Math.min(1, track.now() / Math.max(.1, track.length())) : (over || beatDone) ? 1 : 0;
     const len = over ? geo.total : sp.a + (sp.b - sp.a) * Math.min(1, (at.b + part) / scene().beats.length);
     const inked = svg.querySelector('.inked'), p = inked.getPointAtLength(len);
     inked.setAttribute('stroke-dasharray', `${len} ${geo.total + 10}`);
@@ -326,7 +370,8 @@
   }
   $('line').onclick = e => {
     if (!geo) return;
-    const x = e.clientX - $('line').getBoundingClientRect().left, s = Math.max(0, geo.spans.findIndex(p => x < p.x1)), sp = geo.spans[s];
+    const x = e.clientX - $('line').getBoundingClientRect().left;
+    const i = geo.spans.findIndex(p => x < p.x1), s = i < 0 ? geo.spans.length - 1 : i, sp = geo.spans[s];
     if (sp) go(s, Math.floor((x - sp.x0) / (sp.x1 - sp.x0) * scenes[s].beats.length));
   };
   (function tick() {
@@ -360,7 +405,7 @@
     voice.on = on;
     showVoice();
     post({ type: 'voice', on });
-    if (playing) startTrack();
+    if (playing) startTrack(); else stopTrack();
   }
 
   // ---- Buttons ----
@@ -383,6 +428,13 @@
   $('rate').onchange = () => { voice.rate = Number($('rate').value); track?.rate(voice.rate); post({ type: 'rate', rate: voice.rate }); };
   $('voice').onclick = () => setVoice(!voice.on);
   $('waitSkip').onclick = () => { undrawn.add(scene().id); showPage(); playing = true; controls(); startTrack(); };
+  $('redraw').onclick = () => {
+    const sc = scene();
+    if (!sc || sc.cover || sc.redrawing) return;
+    sc.redrawing = true; sc.failed = ''; sc.page = null;
+    undrawn.delete(sc.id); drop(sc.id); stopTrack(); showPage();
+    post({ type: 'redraw', scene: sc.id });
+  };
   $('giveUp').onclick = () => post({ type: 'cancel' });
 
   // ---- Scribbling on the page, and asking about what was circled ----
@@ -421,6 +473,7 @@
   };
   const hint = () => { $('question').placeholder = circled ? 'What about it?' : drawing ? 'Circle something, then ask about it' : 'Stop me and ask'; };
   function setCircled(words) {
+    if (!words) marked = null;
     circled = words ? { words, ...marked } : null;
     $('circled').hidden = !circled;
     $('circledText').textContent = words;
@@ -445,7 +498,7 @@
     $('reply').replaceChildren(el('span', 'hint', `Drawing an answer to “${question.slice(0, 90)}”. Go on reading if you like.`), cancel);
   }
   $('ask').onsubmit = e => { e.preventDefault(); ask($('question').value); };
-  $('question').onfocus = () => { if (playing) pause(); };
+  $('question').onfocus = () => { clearTimeout(held); if (playing) pause(); };
 
   document.addEventListener('keydown', e => {
     if (e.target.tagName === 'INPUT' && e.target.type === 'text') { if (e.key === 'Escape') e.target.blur(); return; }
@@ -465,7 +518,7 @@
   // ---- Messages ----
   const fromPage = {
     up(f, m) { clearTimeout(f.late); f.up = true; const mended = !!f.old; remove(f.old); f.old = null; f.size = { w: Math.max(1280, +m.w || 0), h: Math.max(720, +m.h || 0) }; fit(); if (f.sc === scene()) { const waited = !$('wait').hidden; showPage(mended); if (waited && playing) startTrack(); } },
-    broke: (f, m) => broke(f, m.error),
+    broke: (f, m) => broke(f, m.error, !!m.drawn),
     code(f, m) { f.cards = { beat: +m.beat, cards: (Array.isArray(m.cards) ? m.cards : []).slice(0, 4).map(c => ({ ref: String(c?.ref), startLine: +c?.startLine, endLine: +c?.endLine })) }; if (f.sc === scene() && f.cards.beat === at.b) onCode(f); },
     open(f, m) { if (f.sc === scene() && Date.now() - opened > 1000) { opened = Date.now(); post({ type: 'open', ref: String(m.ref), startLine: +m.startLine, endLine: +m.endLine }); } },
     done(f, m) {
@@ -501,10 +554,13 @@
       for (const c of clips.values()) if (c.url) URL.revokeObjectURL(c.url);
       clips.clear();
       if (playing && was.on !== voice.on) startTrack();
+      else if (!playing) stopTrack();
     },
     page(m) {
       const sc = scenes.find(s => s.id === m.scene);
       if (!sc) return;
+      sc.redrawing = false;
+      sc.failed = m.failed || '';
       sc.page = { html: m.html, code: m.code, data: m.data };
       keepNear();
       if (sc === scene() && !frames.get(sc.id)?.old) showPage(true);

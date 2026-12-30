@@ -50,7 +50,7 @@ const writer = again => [
 const kit = `The page
 A 1280 by 720 canvas. Your fragment goes inside <div id="page">, which is exactly that size and already paper: do not paint a background. Reply with only the HTML fragment: optional <style>, elements, and one <script>. No Markdown fence, no <html> or <body>, no imports, no network, no external files or images, no top-level await. d3 (version 7) is loaded. Everything else you draw yourself with SVG, HTML, CSS or canvas.
 Coordinates are pixels from the top left. Keep everything inside 40..1240 across and 30..690 down. Text at least 18px.
-The hand-drawn look comes from the kit. Use its colours by name in pen calls, or as CSS variables so dark theme works: ink, pencil (quiet grey), red, green, blue, orange, marker (yellow), marker-soft, card, rule, written var(--ink) and so on. Never write hex colours or black or white.
+The hand-drawn look comes from the kit. Use its colours by name in pen calls, or as CSS variables so dark theme works: ink, pencil (quiet grey), red, green, blue, orange, marker (yellow), marker-soft, card, rule, written var(--ink) and so on. Never write hex colours or black or white. Bare colour names such as marker work only in pen calls; hand-written SVG and CSS need var(--marker), and text must keep the page's own font.
 
 Beats
 Beats count from 0. Put data-beat="2" on any element to have it appear at beat 2 and stay, data-beat="2-3" to have it there only during 2 and 3. Pen calls take the same as options: {beat:2} or {beat:2, until:3}. Things with no beat are there from the start. New things draw themselves in.
@@ -73,7 +73,7 @@ pen.flow({nodes:[{id,text,kind:"decision"|"end",beat}],edges:[{from,to,label}],x
 const c = pen.chart({x,y,w,h,title,xLabel,yLabel,yDomain,zero,format,series:[{points:[[x,y],...],kind:"line"|"area"|"bars"|"dots",color,label,beat,dash}]})  hand-drawn axes, exact data, hover to read values. x may be Date, number or name. x,y,w,h is the plot itself: leave 100 on its left, 130 on its right for line labels, 60 above and 80 below. c.at(xValue,yValue) gives [px,py] so you can circle or annotate a point.
 
 Real material (never retype it, never invent it)
-<real-code ref="e1" lines="10-24" focus="1:12-13 2:18" style="position:absolute;left:60px;top:120px;width:640px"></real-code>  shows the reader's real lines. focus lights lines 12 to 13 from beat 1 and line 18 from beat 2. About 60 characters fit in 640px and each line is 26px high. Show at most 16 lines.
+<real-code ref="e1" lines="10-24" focus="1:12-13 2:18" style="position:absolute;left:60px;top:120px;width:640px"></real-code>  shows the reader's real lines. focus lights lines 12 to 13 from beat 1 and line 18 from beat 2. About 60 characters fit in 640px and each line is 26px high; the first one starts 44px below the top. Show at most 16 lines. To point at a line, mark it, never place a shape over it by eye: pen.mark("real-code li:nth-child(2) span", "circle") marks the second line shown.
 const d = story.data("d1")  for tables: d.columns, d.rows, d.col("name"), d.points("date","equity") (dates arrive as Date). For metrics: d.get("sharpe"), d.values. Rows may be an even sample; d.rowCount is the full count.`;
 
 const taste = `Make it worth looking at

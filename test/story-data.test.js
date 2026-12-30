@@ -246,3 +246,68 @@ test('one folder: run-like name parts and shared array keys pair files, earlier 
   assert.deepEqual(await pairsOf({ 'new.json': doc, 'old.json': doc }), [['old.json › equity', 'new.json › equity'], ['old.json', 'new.json']]);
   assert.deepEqual(await pairsOf({ 'alpha.json': doc, 'gamma.json': doc }), [['alpha.json › equity', 'gamma.json › equity'], ['alpha.json', 'gamma.json']]);
 });
+
+test('3.5: exact integer comparisons, non-numeric cells vs blanks, shared DD/MM order, empty quoted CSV, and cut-off JSONL last line', async () => {
+  const root = tmp();
+  const cmp = async (dir, a, b, ext = 'csv') => {
+    put(root, `${dir}/before/r.${ext}`, a);
+    put(root, `${dir}/after/r.${ext}`, b);
+    return readResults([path.join(root, `${dir}/before`), path.join(root, `${dir}/after`)]);
+  };
+
+  // Large integers (ids in metrics and tables, and 1s ms timestamps) differing by 1 are never identical.
+  const ids = (await cmp('ids', 'name,order\na,1700000001\nb,1700000005\nc,3\n', 'name,order\na,1700000002\nb,1700000005\nc,3\n')).comparisons[0];
+  assert.equal(ids.identical, false);
+  assert.deepEqual([ids.changes[0].key, ids.changes[0].a, ids.changes[0].b], ['a', 1700000001, 1700000002]);
+  const idsTable = (await cmp('ids2', 'name,order,qty\na,1700000001,1\nb,1700000005,1\n', 'name,order,qty\na,1700000002,1\nb,1700000005,1\n')).comparisons[0];
+  assert.equal(idsTable.identical, false);
+  assert.equal(idsTable.firstDivergence.column, 'order');
+
+  const ts = (await cmp('ts', 'day,filled\n2024-01-01,2024-01-01 10:00:00\n2024-01-02,2024-01-02 11:00:00\n', 'day,filled\n2024-01-01,2024-01-01 10:00:01\n2024-01-02,2024-01-02 11:00:00\n')).comparisons[0];
+  assert.equal(ts.identical, false);
+  assert.equal(ts.firstDivergence.column, 'filled');
+
+  // Unreadable numeric cells (inf vs -inf, ERROR vs blank) stay distinct from blanks and each other.
+  const inf = (await cmp('inf', 'day,pf,x\n' + '1,1.5,1\n'.repeat(20) + '21,inf,1\n', 'day,pf,x\n' + '1,1.5,1\n'.repeat(20) + '21,-inf,1\n')).comparisons[0];
+  assert.equal(inf.identical, false);
+  assert.deepEqual([inf.firstDivergence.a, inf.firstDivergence.b], ['inf', '-inf']);
+
+  const err = (await cmp('err', 'day,pnl\n' + Array.from({ length: 20 }, (_, i) => `${i + 1},5`).join('\n') + '\n21,ERROR\n', 'day,pnl\n' + Array.from({ length: 20 }, (_, i) => `${i + 1},5`).join('\n') + '\n21,\n')).comparisons[0];
+  assert.equal(err.identical, false);
+  assert.deepEqual([err.firstDivergence.a, err.firstDivergence.b], ['ERROR', null]);
+
+  // DD/MM settled by one file in a compared pair applies to the ambiguous file too.
+  const rows = n => 'date,eq\n' + Array.from({ length: n }, (_, i) => `${String(i + 1).padStart(2, '0')}/03/2024,${100 + i}`).join('\n') + '\n';
+  const dm = (await cmp('dmy', rows(20), rows(12))).comparisons[0];
+  assert.deepEqual([dm.key, dm.shared, dm.onlyInA, dm.onlyInB], ['date', 12, 8, 0]);
+  // Works in reverse order too (short ambiguous run first, long run second).
+  const dmRev = (await cmp('dmy2', rows(12), rows(20))).comparisons[0];
+  assert.deepEqual([dmRev.key, dmRev.shared, dmRev.onlyInA, dmRev.onlyInB], ['date', 12, 0, 8]);
+
+  // CSV holding only "" reports "empty file" instead of throwing.
+  const qcsv = put(root, 'empty-quote.csv', '""\n');
+  const qres = await readResults([qcsv]);
+  assert.equal(qres.datasets.length, 0);
+  assert.deepEqual(qres.skipped, [{ name: 'empty-quote.csv', why: 'empty file' }]);
+
+  // JSONL with a truncated last line keeps earlier rows and records a note; a bad middle line still rejects the file.
+  const jl = await cmp('jsonl', '{"a":1}\n{"a":2}\n', '{"a":1}\n{"a":', 'jsonl');
+  assert.equal(jl.datasets.length, 2);
+  assert.equal(jl.comparisons.length, 1);
+  assert.equal(jl.comparisons[0].identical, false);
+  assert.ok(jl.skipped.some(s => s.name.endsWith('after/r.jsonl') && /last line/i.test(s.why)));
+
+  const badMid = put(root, 'bad-mid.jsonl', '{"a":1}\n{bad\n{"a":2}\n');
+  const badRes = await readResults([badMid]);
+  assert.equal(badRes.datasets.length, 0);
+  assert.deepEqual(badRes.skipped, [{ name: 'bad-mid.jsonl', why: 'not valid JSON lines' }]);
+});
+
+test('a page gets days as year-month-day whatever the file wrote, and a gap where a number or a day should be', async () => {
+  const days = Array.from({ length: 12 }, (_, i) => `${String(i + 10).padStart(2, '0')}/03/2024`), root = tmp();
+  const file = put(root, 'r.csv', `date,at,pnl\n${days.map((d, i) => `${d},${d} 09:30,${i === 3 ? 'ERROR' : i}`).join('\n')}\nn/a,,5\n`);
+  const { datasets: [d] } = await readResults([file]), page = pageData(d);
+  assert.deepEqual(page.types, ['date', 'date', 'number']);
+  assert.deepEqual([page.rows[0], page.rows[3], page.rows[12]], [['2024-03-10', '2024-03-10T09:30:00', 0], ['2024-03-13', '2024-03-13T09:30:00', null], [null, null, 5]]);
+  assert.equal(d.rows[3][2], 'ERROR'); // the model is still told what the file says
+});

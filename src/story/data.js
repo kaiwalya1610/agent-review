@@ -115,13 +115,23 @@ function toTime(v, dayFirst) {
   return t;
 }
 
-const isDayFirst = values => values.some(v => typeof v === 'string' && Number(SLASH.exec(v.trim())?.[1]) > 12);
+function slashOrder(values) {
+  let dmy = false, mdy = false;
+  for (const v of values) {
+    const m = typeof v === 'string' && SLASH.exec(v.trim());
+    if (!m) continue;
+    if (+m[1] > 12) dmy = true;
+    if (+m[2] > 12) mdy = true;
+  }
+  return dmy && !mdy ? 'dmy' : mdy && !dmy ? 'mdy' : null;
+}
 const isEpoch = n => (n >= 1e8 && n < 5e9) || (n >= 1e11 && n < 5e12);
 
 // Raw cells of one column become typed cells plus the column's facts.
-function readColumn(name, raw) {
+function readColumn(name, raw, forceDayFirst) {
   let filled = 0, numbers = 0, dates = 0, percent = false;
-  const dayFirst = isDayFirst(raw);
+  const dateOrder = forceDayFirst === undefined ? slashOrder(raw) : (forceDayFirst ? 'dmy' : 'mdy');
+  const dayFirst = dateOrder === 'dmy';
   const nums = new Array(raw.length);
   for (let i = 0; i < raw.length; i++) {
     const v = raw[i];
@@ -135,14 +145,18 @@ function readColumn(name, raw) {
   const column = { name, type: 'text', empty: 0 };
   let cells, times = null;
   if (filled && numbers >= filled * 0.9) {
-    cells = nums;
+    cells = nums.map((n, i) => (n !== null ? n : isEmpty(raw[i]) ? null : String(raw[i]).trim()));
     column.type = 'number';
     if (percent) column.unit = '%';
     if (TIME_NAME.test(name) && nums.every(n => n === null || isEpoch(n))) { column.type = 'date'; times = nums.map(n => (n === null ? null : toTime(n))); }
   } else if (filled && dates >= filled * 0.9) {
     column.type = 'date';
     times = raw.map(v => (typeof v === 'string' ? toTime(v, dayFirst) : null));
-    cells = raw.map((v, i) => (times[i] === null ? null : v.trim()));
+    // 03/02/2024 is written out as 2024-02-03: a page, and the model, would read it the American way.
+    cells = raw.map((v, i) => {
+      const s = isEmpty(v) ? null : String(v).trim(), slash = times[i] !== null && SLASH.exec(s);
+      return slash ? new Date(times[i]).toISOString().slice(0, slash[4] ? 19 : 10) : s;
+    });
   } else cells = raw.map(v => (isEmpty(v) ? null : String(v)));
   for (const c of cells) if (c === null) column.empty++;
 
@@ -156,17 +170,17 @@ function readColumn(name, raw) {
   let lo = -1, hi = -1, first = -1, last = -1, sum = 0, n = 0;
   const order = times || cells;
   for (let i = 0; i < cells.length; i++) {
-    if (cells[i] === null) continue;
+    if (typeof order[i] !== 'number') continue;
     if (first < 0) first = i;
     last = i;
     if (lo < 0 || order[i] < order[lo]) lo = i;
     if (hi < 0 || order[i] > order[hi]) hi = i;
-    if (column.type === 'number') { sum += cells[i]; n++; }
+    if (column.type === 'number') { sum += order[i]; n++; }
   }
   const at = i => (i < 0 ? null : cells[i]);
   Object.assign(column, { min: at(lo), max: at(hi), first: at(first), last: at(last) });
   if (column.type === 'number') column.mean = n ? sum / n : null;
-  return { column, cells, times, lo, hi, sum };
+  return { column, cells, times, lo, hi, sum, ...(column.type === 'date' ? { dateOrder, raw } : {}) };
 }
 
 // ---- tables ----
@@ -342,14 +356,26 @@ async function load(item) {
   if (kind === 'text') return { parts: [{ key: '', data: readText(text) }] };
   if (kind === 'csv' || kind === 'tsv') {
     const [header, ...rows] = parseDelimited(text, kind === 'csv' ? ',' : '\t');
+    if (!header) return { why: 'empty file' };
     const table = makeTable(header, rows);
     return { parts: [{ key: '', data: asMetrics(table, rows) || table }] };
   }
-  let parts;
-  try {
-    parts = readJson(kind === 'json' ? parseJson(text) : text.split('\n').filter(l => l.trim()).map(parseJson));
-  } catch { return { why: kind === 'json' ? 'not valid JSON' : 'not valid JSON lines' }; }
-  return parts.length ? { parts } : { why: 'no data inside' };
+  let parts, note;
+  if (kind === 'json') {
+    try { parts = readJson(parseJson(text)); } catch { return { why: 'not valid JSON' }; }
+  } else {
+    const lines = text.split('\n').filter(l => l.trim());
+    const docs = [];
+    for (let i = 0; i < lines.length; i++) {
+      try { docs.push(parseJson(lines[i])); }
+      catch {
+        if (i === lines.length - 1 && docs.length) { note = 'last line was incomplete and skipped'; break; }
+        return { why: 'not valid JSON lines' };
+      }
+    }
+    parts = readJson(docs);
+  }
+  return parts.length ? { parts, note } : { why: 'no data inside' };
 }
 
 function toDataset(id, name, file, data) {
@@ -361,7 +387,8 @@ function toDataset(id, name, file, data) {
 
 // ---- comparing ----
 
-const same = (a, b) => a === b || (typeof a === 'number' && typeof b === 'number' && Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b)));
+// Whole numbers (ids, millisecond timestamps) compare exactly; floats keep a small relative tolerance.
+const same = (a, b) => a === b || (typeof a === 'number' && typeof b === 'number' && !(Number.isInteger(a) && Number.isInteger(b)) && Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b)));
 
 const rowObject = (table, names, i) => Object.fromEntries(names.map(n => [n, table.cols[table.names.indexOf(n)].cells[i]]));
 
@@ -441,7 +468,8 @@ function compareTables(A, B) {
     const blank = col => col.column.empty === col.cells.length;
     const numeric = [a, b].some(c => c.column.type === 'number') && [a, b].every(c => c.column.type === 'number' || blank(c));
     // Dates are compared as moments, so two ways of writing one day are not a change.
-    const va = a.times && b.times ? a.times : a.cells, vb = a.times && b.times ? b.times : b.cells;
+    const va = a.times && b.times ? a.times.map((t, i) => t ?? a.cells[i]) : a.cells;
+    const vb = a.times && b.times ? b.times.map((t, i) => t ?? b.cells[i]) : b.cells;
     const skip = counters.includes(name);
     let firstDiff = null, biggestGap = null, equal = 0, textPair = -1;
     for (let p = 0; p < pairs.length; p++) {
@@ -453,7 +481,7 @@ function compareTables(A, B) {
       if (!numeric) { if (textPair < 0) textPair = p; continue; }
       const x = a.cells[i], y = b.cells[j];
       firstDiff ??= { at: at(p), row: i + 1, a: x, b: y, pair: p };
-      if (x !== null && y !== null && (!biggestGap || Math.abs(x - y) > biggestGap.gap)) biggestGap = { at: at(p), a: x, b: y, gap: Math.abs(x - y) };
+      if (typeof x === 'number' && typeof y === 'number' && (!biggestGap || Math.abs(x - y) > biggestGap.gap)) biggestGap = { at: at(p), a: x, b: y, gap: Math.abs(x - y) };
     }
     if (!numeric) {
       if (textPair < 0) continue;
@@ -561,22 +589,36 @@ function findPairs(entries) {
 }
 
 async function readResults(paths) {
-  const entries = [], datasets = [], skipped = [];
+  const entries = [], skipped = [];
   for (const item of gather(paths)) {
-    const full = datasets.length >= LIMITS.datasets;
+    const full = entries.length >= LIMITS.datasets;
     const over = { why: `over the limit of ${LIMITS.datasets} datasets` };
-    const { parts, why } = full && !item.why && isData(item.file) ? over : await load(item);
+    const { parts, why, note } = full && !item.why && isData(item.file) ? over : await load(item);
     if (why) { skipped.push({ name: item.name, why }); continue; }
+    if (note) skipped.push({ name: item.name, why: note });
     for (const { key, data } of parts) {
       const name = key ? `${item.name} › ${key}` : item.name;
-      if (datasets.length >= LIMITS.datasets) { skipped.push({ name, ...over }); continue; }
-      const id = `d${datasets.length + 1}`;
-      datasets.push(toDataset(id, name, item.file, data));
+      if (entries.length >= LIMITS.datasets) { skipped.push({ name, ...over }); continue; }
+      const id = `d${entries.length + 1}`;
       entries.push({ id, name, key, data, file: item.file, root: item.root, rel: item.rel });
     }
   }
+  const pairs = findPairs(entries);
+  // When one file of a compared pair settles DD/MM vs MM/DD, re-read the ambiguous file with it.
+  for (const [a, b] of pairs) {
+    if (a.data.kind !== 'table' || b.data.kind !== 'table') continue;
+    for (let i = 0; i < a.data.cols.length; i++) {
+      const ca = a.data.cols[i], j = b.data.names.indexOf(ca.column.name);
+      if (j < 0) continue;
+      const cb = b.data.cols[j];
+      if (ca.column.type !== 'date' || cb.column.type !== 'date') continue;
+      if (ca.dateOrder && !cb.dateOrder) b.data.cols[j] = readColumn(cb.column.name, cb.raw, ca.dateOrder === 'dmy');
+      else if (cb.dateOrder && !ca.dateOrder) a.data.cols[i] = readColumn(ca.column.name, ca.raw, cb.dateOrder === 'dmy');
+    }
+  }
+  const datasets = entries.map(e => toDataset(e.id, e.name, e.file, e.data));
   // Compared on the full data, never on what was sampled or capped.
-  const comparisons = findPairs(entries).map(([a, b]) => ({
+  const comparisons = pairs.map(([a, b]) => ({
     a: a.id, b: b.id, kind: a.data.kind,
     ...(a.data.kind === 'table' ? compareTables(a.data, b.data) : compareValues(a.data, b.data)),
   }));
@@ -698,7 +740,9 @@ function profileFor(results, budget = 24000) {
 // What a drawn page may hold. Its script was written by a model, so it gets what the model may see: the reader's rows, without secrets.
 function pageData(d) {
   const clean = makeCleaner({ datasets: [d] }), base = { id: d.id, name: clean.text(d.name), kind: d.kind }, pair = v => ({ ...v, key: clean.text(v.key), value: clean.value(v.key, v.value) });
-  if (d.kind === 'table') return { ...base, columns: d.columns.map(c => clean.text(c.name)), types: d.columns.map(c => c.type), rows: d.rows.map(r => r.map((v, i) => clean.value(d.columns[i].name, v))), rowCount: d.rowCount, sampled: d.sampled };
+  // An ERROR among numbers has no place on an axis: to a chart it is a gap.
+  const gap = (v, type) => v !== null && ((type === 'number' && typeof v !== 'number') || (type === 'date' && toTime(v) === null));
+  if (d.kind === 'table') return { ...base, columns: d.columns.map(c => clean.text(c.name)), types: d.columns.map(c => c.type), rows: d.rows.map(r => r.map((v, i) => (gap(v, d.columns[i].type) ? null : clean.value(d.columns[i].name, v)))), rowCount: d.rowCount, sampled: d.sampled };
   if (d.kind === 'metrics') return { ...base, values: d.values.map(pair) };
   return { ...base, head: clean.lines(d.head), tail: clean.lines(d.tail), numbers: d.numbers.map(pair) };
 }

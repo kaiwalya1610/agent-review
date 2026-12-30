@@ -35,6 +35,7 @@ function pageHtml({ nonce, asset, source }) {
   </div></section>
 </main>
 <footer id="foot">
+  <div id="failed" role="status" hidden><span id="failedText"></span><button id="redraw" type="button">Draw again</button></div>
   <div id="caption" role="group" aria-label="What is being said"></div>
   <div id="turn" role="status"></div>
   <div id="reply" role="status"></div>

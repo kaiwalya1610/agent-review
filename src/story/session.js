@@ -39,7 +39,7 @@ function createStory({ question, ask, send, log, changed = () => {} }) {
     const data = Object.fromEntries((results?.datasets || []).filter(d => wanted(d.id)).map(d => [d.id, pageData(d)]));
     sc.state = 'ready';
     changed();
-    if (shown) send({ type: 'page', scene: sc.id, html, code, data });
+    if (shown) send({ type: 'page', scene: sc.id, html, code, data, ...(sc.failed ? { failed: sc.failed } : {}) });
   }
   // The page of last resort: the words, and the real code if there is any. It has no script, so it cannot break.
   function plainPage(sc) {
@@ -57,9 +57,16 @@ function createStory({ question, ask, send, log, changed = () => {} }) {
     if (!live() || !scenes.includes(sc)) return;
     if (res.status !== 'ready') {
       log(`Story page "${sc.title}": ${res.message}`);
-      if (sc.tries < 2) return draw(sc);
+      const tried = (res.attempts || []).filter(a => !a.skipped), hopeless = tried.length > 0 && tried.every(a => a.permanent);
+      if (sc.tries < 2 && !hopeless) return draw(sc, broken);
+      if (broken && sc.drawn) { sc.state = 'ready'; return; }
+      sc.html = null;
+      sc.failed = res.message;
+      return sendPage(sc);
     }
-    sc.html = res.status === 'ready' ? res.payload : null;
+    if (broken && sc.drawn) sc.prevHtml = broken.html;
+    sc.html = res.payload;
+    sc.failed = undefined;
     sendPage(sc);
   }
 
@@ -121,9 +128,10 @@ function createStory({ question, ask, send, log, changed = () => {} }) {
       return res;
     },
     // Everything needed to tell it again without asking an AI. Pages not drawn yet are drawn when the reader gets there.
-    snapshot: () => ({ script, evidence, results, pins, at: here, scenes: scenes.map(sc => ({ ...sc, state: sc.state === 'ready' ? 'ready' : undefined, tries: undefined, beats: words(sc.beats) })) }),
+    snapshot: () => ({ script, evidence, results, pins, at: here, scenes: scenes.map((sc, i) => ({ ...sc, state: sc.state === 'ready' && (i === 0 || sc.html) ? 'ready' : undefined, failed: undefined, tries: undefined, drawn: undefined, prevHtml: undefined, beats: words(sc.beats) })) }),
     restore(saved) {
       ({ script, evidence, results, pins, scenes } = saved);
+      for (const sc of scenes.slice(1)) if (!sc.html) { sc.state = undefined; sc.failed = undefined; sc.mended = undefined; }
       written = true;
       const last = scenes.at(-1), ended = saved.at.scene === last.id && saved.at.beat === last.beats.length - 1;
       here = ended ? { scene: 'cover', beat: 0 } : saved.at;
@@ -157,13 +165,35 @@ function createStory({ question, ask, send, log, changed = () => {} }) {
       changed();
       lookAhead();
     },
-    broke(id, error) {
+    broke(id, error, drawn = false) {
       const sc = scenes.find(s => s.id === id);
       if (!sc?.html || sc.state !== 'ready') return; // a plain page has nothing to mend
       log(`Story page "${sc.title}" broke: ${error}`);
-      if (sc.mended) { sc.html = null; return sendPage(sc); }
+      if (drawn) sc.drawn = true;
+      if (sc.mended) {
+        if (sc.drawn) { // the page worked until now: keep it, or go back to it when the mended one never came up
+          const working = !drawn && sc.prevHtml;
+          sc.prevHtml = undefined;
+          if (!working) return;
+          sc.html = working;
+          return sendPage(sc);
+        }
+        sc.html = null;
+        sc.failed = String(error);
+        return sendPage(sc);
+      }
       sc.mended = true;
       return draw(sc, { error: String(error), html: sc.html });
+    },
+    redraw(id) {
+      const sc = scenes.find(s => s.id === id);
+      if (!sc || sc.id === 'cover' || sc.state === 'drawing') return;
+      sc.failed = undefined;
+      sc.tries = undefined;
+      sc.mended = undefined;
+      sc.drawn = undefined;
+      sc.prevHtml = undefined;
+      return draw(sc);
     },
     // The answer becomes a page of its own, right after the one the reader stopped at.
     async ask({ question: q, circled, scene, beat }) {
