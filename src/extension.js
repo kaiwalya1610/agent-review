@@ -44,6 +44,7 @@ const { createSpeech } = require('./story/voice');
 const { openPanel } = require('./story/panel');
 const { locate } = require('./story/pins');
 const { createShelf, ID: STORY_ID } = require('./story/saved');
+const { STYLES, TRANSPARENCY, DEFAULT_MODEL, MOST_SPEND, UNPRICED, openRouterImageModels, openRouterPicture } = require('./story/pictures');
 const { captureHunkTarget, captureSelectionTarget, captureFeatureTarget, createLedger, isWithinRoot, canonicalRoot } = require('./walkthrough/evidence');
 
 const SCHEME = 'agent-review';
@@ -116,6 +117,7 @@ class Review {
     this.storyTab = null;
     this.voice = voice;
     this.voiceModels = null; // OpenRouter's speech models, fetched when the reader opens that choice
+    this.imageModels = null; // and its image models, for pictures in stories
     this.genAbort = null;
     this.explanations = new Map();
     this.picks = new WeakMap(); // cached answer -> (question index -> ever answered right)
@@ -2458,6 +2460,7 @@ class Review {
       };
     });
     const workspaceName = [...this.folders.keys()].map(f => path.basename(f)).join(', ');
+    const routerKey = !!await this.voiceKey(); // one key for the voice and the pictures
     return {
       kind: 'ai',
       trusted: !!vscode.workspace.isTrusted,
@@ -2477,10 +2480,17 @@ class Review {
         model: this.cfg('voice.openRouterModel', ''),
         voice: this.cfg('voice.openRouterVoice', ''),
         models: this.voiceModels,
-        hasKey: !!await this.voiceKey(),
+        hasKey: routerKey,
         speed: this.voiceSpeed(),
         speeds: VOICE_SPEEDS,
         playing: !!this.voiceSample,
+      },
+      images: {
+        enabled: this.cfg('images.enabled', false) === true,
+        ...this.imageSettings(),
+        models: this.imageModels,
+        styles: [{ id: 'auto', label: 'Let the writer choose' }, ...Object.entries(STYLES).map(([id, { label }]) => ({ id, label }))],
+        hasKey: routerKey,
       },
       notice: this.aiNotice || '',
       workspaceName,
@@ -2561,10 +2571,16 @@ class Review {
         this.voiceSample = null;
         this.voice.stop();
         return this.postAiState();
+      case 'saveImages':
+        await this.saveImages(msg);
+        return this.postAiState();
+      case 'loadImageModels':
+        await this.listImageModels();
+        return this.postAiState();
       case 'clearVoiceKey':
         await this.context.secrets.delete(VOICE_KEY);
-        await vscode.workspace.getConfiguration('agentReview').update('voice.engine', undefined, vscode.ConfigurationTarget.Global);
-        this.aiNotice = 'OpenRouter voice key removed. The local voice reads your walkthroughs.';
+        for (const name of ['voice.engine', 'images.enabled']) await vscode.workspace.getConfiguration('agentReview').update(name, undefined, vscode.ConfigurationTarget.Global);
+        this.aiNotice = 'OpenRouter key removed. The local voice reads your walkthroughs, and stories are drawn without pictures.';
         return this.postAiState();
       case 'setFontSize':
         await this.setFontSize(msg.fontSize);
@@ -2838,7 +2854,8 @@ class Review {
     this.endStory();
     // Each page is its own call, made with the provider that wrote the script, if it is still switched on.
     const ask = ({ question: q = question, instructions, validate, data, signal, timeoutMs }) => explain(vscode, this.context, pinFirst(this.explanationConfig(), story.provider), { mode: 'feature', question: q, evidence: [] }, signal, true, { deep: true, timeoutMs, round: { instructions, validate, data } });
-    const story = this.story = createStory({ question, ask, send: m => { if (this.story === story) this.storyTab?.send(m); }, log: m => this.log(m), changed: () => {
+    const paint = (art, signal) => this.paintPicture(story, art, signal);
+    const story = this.story = createStory({ question, ask, paint, send: m => { if (this.story === story) this.storyTab?.send(m); }, log: m => this.log(m), changed: () => {
       clearTimeout(story.saving);
       if (story.script) story.saving = setTimeout(() => this.saveStory(story).catch(e => this.log(e)), 500);
     } });
@@ -2862,10 +2879,10 @@ class Review {
   saveStory(story) {
     if (!story.script || story.dropped) return Promise.resolve();
     const { id, question, provider, providerId, reads, resultNames, notRead, made = story.made = Date.now() } = story;
-    const copy = story.snapshot(), about = { title: story.script.title, question, made, provider, providerId, label: story.label, reads, resultNames, notRead };
+    const copy = story.snapshot(), painted = story.painted(), about = { title: story.script.title, question, made, provider, providerId, label: story.label, reads, resultNames, notRead };
     const write = (this.storyWrites || Promise.resolve()).then(async () => {
       if (story.dropped) return;
-      await this.shelf.save(id, about, copy);
+      await this.shelf.save(id, about, copy, painted);
       if (!this.wt.saved.some(s => s.id === id)) { await this.listSaved(); this.redrawAsk(); }
     });
     this.storyWrites = write.catch(() => {}); // the caller reports it; the next save, open or delete goes on
@@ -2880,11 +2897,11 @@ class Review {
     if (this.story?.id === id && this.story.script) return this.showStory();
     if (!STORY_ID.test(id)) return;
     await this.storyWrites;
-    const { about, story: kept } = await this.shelf.load(id);
+    const { about, story: kept, painted } = await this.shelf.load(id);
     this.enterExplore({ fresh: true });
     this.closeStory();
     const story = this.newStory(about.question, id);
-    story.restore(kept);
+    story.restore(kept, painted);
     Object.assign(story, { made: about.made, provider: about.provider, providerId: about.providerId, label: about.label, reads: about.reads, resultNames: about.resultNames, notRead: about.notRead });
     await this.tellStory({ provider: about.label, providerId: about.providerId });
     for (const pin of story.pins) await this.placePin(story, pin);
@@ -3010,11 +3027,15 @@ class Review {
     const notRead = (results?.skipped || []).map(s => `${s.name}: ${s.why}`);
     if (results && !results.datasets.length && !draft.request.evidence.length && draft.scope !== 'project') return { status: 'error', message: `None of the results could be read. ${notRead.slice(0, 3).join('. ')}` };
     const data = results ? { results: profileFor(results, STORY_RESULT_BYTES), ...(notRead.length ? { resultsNotRead: notRead.slice(0, 12) } : {}) } : {};
+    const options = await this.imageOptions();
+    if (ac.signal.aborted) return null;
+    const pictures = options && { most: options.most, style: options.style, transparency: options.transparency }; // never the key
     const res = await story.begin({
+      pictures,
       write: (signal, onText) => {
-        if (draft.scope === 'project') return this.askProjectScope(draft, cfg, ac, view, { onText, instructions: writer, reply: again => (again ? readScriptOrRequest : readScript), data, mapBytes: STORY_MAP_BYTES, timeoutMs: 300_000, progress: 'Working out how to tell it. This can take a minute.' });
+        if (draft.scope === 'project') return this.askProjectScope(draft, cfg, ac, view, { onText, instructions: again => writer(again, pictures), reply: again => raw => (again ? readScriptOrRequest : readScript)(raw, pictures), data, mapBytes: STORY_MAP_BYTES, timeoutMs: 300_000, progress: 'Working out how to tell it. This can take a minute.' });
         this.storyTab?.send({ type: 'status', text: 'Working out how to tell it. This can take a minute.' });
-        return explain(vscode, this.context, cfg, draft.request, signal, true, { deep: true, timeoutMs: 300_000, round: { instructions: writer(false), validate: readScript, data, onText, repair: true } });
+        return explain(vscode, this.context, cfg, draft.request, signal, true, { deep: true, timeoutMs: 300_000, round: { instructions: writer(false, pictures), validate: raw => readScript(raw, pictures), data, onText, repair: true } });
       },
       // Only code that was really sent, already redacted from its full file.
       material: () => {
@@ -3468,6 +3489,77 @@ class Review {
     if (this.voiceSample !== sample) return;
     this.voiceSample = null;
     return this.postAiState();
+  }
+  // ---- Pictures in stories: an image model reached with the voice's key ----
+  // Settings files can hold anything.
+  imageSettings() {
+    const model = this.cfg('images.model', DEFAULT_MODEL), style = this.cfg('images.style', 'auto'), transparency = this.cfg('images.transparency', 'auto'), most = Number(this.cfg('images.perStory', 3));
+    return {
+      model: (typeof model === 'string' && model.trim()) || DEFAULT_MODEL,
+      style: Object.hasOwn(STYLES, style) ? style : 'auto',
+      transparency: TRANSPARENCY.includes(transparency) ? transparency : 'auto',
+      perStory: Number.isFinite(most) ? Math.min(8, Math.max(1, Math.round(most))) : 3,
+    };
+  }
+  // null when stories get no pictures.
+  async imageOptions() {
+    const apiKey = this.cfg('images.enabled', false) === true && await this.voiceKey();
+    if (!apiKey) return null;
+    const { perStory, ...settings } = this.imageSettings();
+    return { apiKey, ...settings, most: perStory };
+  }
+  async listImageModels() {
+    if (!this.imageModels?.length) this.imageModels = await openRouterImageModels().catch(err => { this.log(`Picture models: ${err.message}`); return []; });
+    return this.imageModels;
+  }
+  // A picture that cannot be made never stops a story. After two failures in a row no more are asked for.
+  async paintPicture(story, art, signal) {
+    if (story.unpainted >= 2 || !await this.imageOptions()) return null;
+    const { spent = 0, dearest = 0 } = story; // the next one is taken to cost as much as the dearest so far
+    if (spent + dearest > MOST_SPEND) { this.log(`Picture: not asked for, this story's pictures cost $${spent.toFixed(2)} already`); return null; }
+    const models = await this.listImageModels(), options = await this.imageOptions(); // read last: they may have been switched off meanwhile
+    if (!options) return null;
+    try {
+      const picture = await openRouterPicture(art, { ...options, models }, signal);
+      const cost = picture.cost ?? UNPRICED;
+      Object.assign(story, { unpainted: 0, spent: spent + cost, dearest: Math.max(dearest, cost) });
+      return picture;
+    } catch (err) {
+      if (signal.aborted) throw err;
+      this.log(`Picture: ${err.message}`);
+      story.unpainted = err.final ? 2 : (story.unpainted || 0) + 1;
+      if (!story.pictureNotice && this.story === story) {
+        story.pictureNotice = true;
+        const text = `${err.message}. Drawing by hand instead.`;
+        this.storyTab?.send({ type: 'notice', text });
+        vscode.window.setStatusBarMessage(`Vetted: ${text}`, 8000); // the tab shows no notices until the story has begun
+      }
+      return null;
+    }
+  }
+  async allowPictures() {
+    return await vscode.window.showWarningMessage('With pictures on, a story may send OpenRouter a brief for a picture to paint: what it shows, what it explains, the title and art direction of the story, and the title and narration of its page. The AI that writes the story words all of it from your code, result files and question. Known secrets are removed first. Each picture costs credits: a few cents with most models, more with the strongest. A story stops asking for pictures when the next one could take them past 50 cents.', { modal: true }, 'Use pictures') === 'Use pictures';
+  }
+  // Settings from the pictures card of the AI tab.
+  async saveImages(msg) {
+    const text = v => typeof v === 'string' ? v.trim() : '';
+    const on = !!msg.enabled, key = text(msg.apiKey);
+    if (on) {
+      if (!key && !await this.voiceKey()) { this.aiNotice = 'Enter an OpenRouter API key first.'; return; }
+      if (this.cfg('images.enabled', false) !== true && !await this.allowPictures()) { this.aiNotice = 'Picture settings not changed.'; return; }
+    }
+    if (key) await this.context.secrets.store(VOICE_KEY, key);
+    const conf = vscode.workspace.getConfiguration('agentReview');
+    for (const [name, value, allowed, fallback] of [
+      ['enabled', on, true, false],
+      ['model', text(msg.model) || undefined, true],
+      ['style', msg.style, msg.style === 'auto' || Object.hasOwn(STYLES, msg.style), 'auto'],
+      ['transparency', msg.transparency, TRANSPARENCY.includes(msg.transparency), 'auto'],
+      ['perStory', msg.perStory, Number.isInteger(msg.perStory) && msg.perStory >= 1 && msg.perStory <= 8, 3],
+    ]) {
+      if (allowed && this.cfg(`images.${name}`, fallback) !== value) await conf.update(`images.${name}`, value, vscode.ConfigurationTarget.Global);
+    }
+    this.aiNotice = 'Picture settings saved.';
   }
   async setVoiceKey() {
     if (!await this.allowOpenRouterVoice()) return;
@@ -3924,7 +4016,7 @@ async function activate(context) {
       await r.refresh();
     })),
     ...(typeof w.onDidChangeConfiguration === 'function'
-      ? [w.onDidChangeConfiguration(safe(async e => { if (e.affectsConfiguration('agentReview')) { if (e.affectsConfiguration('agentReview.fontSize') && typeof r.sidebar.postFontSize === 'function') { r.sidebar.postFontSize(r.fontSize()); await r.postAiState(); } if (!r.cfg('explain.automatic', true)) r.cancelExplanation(); if (e.affectsConfiguration('agentReview.voice')) { if (!r.cfg('voice.enabled', false)) r.voice.stop(); if (e.affectsConfiguration('agentReview.voice.speed')) r.voiceSpeedChanged(); await r.storyVoice(); await r.postAiState(); } if (!['fontSize', 'explain.automatic', 'voice'].some(k => e.affectsConfiguration(`agentReview.${k}`))) r.envChanged({ kind: 'config' }); await r.syncWorkspaceFolders(); await r.decorateAll(); } }))]
+      ? [w.onDidChangeConfiguration(safe(async e => { if (e.affectsConfiguration('agentReview')) { if (e.affectsConfiguration('agentReview.fontSize') && typeof r.sidebar.postFontSize === 'function') { r.sidebar.postFontSize(r.fontSize()); await r.postAiState(); } if (!r.cfg('explain.automatic', true)) r.cancelExplanation(); if (e.affectsConfiguration('agentReview.voice')) { if (!r.cfg('voice.enabled', false)) r.voice.stop(); if (e.affectsConfiguration('agentReview.voice.speed')) r.voiceSpeedChanged(); await r.storyVoice(); await r.postAiState(); } if (e.affectsConfiguration('agentReview.images')) await r.postAiState(); if (!['fontSize', 'explain.automatic', 'voice', 'images'].some(k => e.affectsConfiguration(`agentReview.${k}`))) r.envChanged({ kind: 'config' }); await r.syncWorkspaceFolders(); await r.decorateAll(); } }))]
       : []),
     { dispose: () => { r.voice.stop(); r.closeStory(); r.closeReading(); r.cancelExplanation(); r.genAbort?.abort(); clearTimeout(r.announceTimer); clearTimeout(r.writeTimer); clearTimeout(r.focusTimer); if (r.player) r.player.dispose(); if (r.runtime) { r.activeTour = null; r.runtime.dispose(); } for (const k of [...r.folders.keys()]) r.removeFolder(k); } },
   );

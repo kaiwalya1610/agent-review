@@ -2,6 +2,7 @@
 // What the writer and the artist are told, and how their replies are read. Neither gets a list of block types to fill in:
 // the writer decides what the pages are, and the artist draws them with whatever fits.
 const { readRequest } = require('../explain/answer');
+const { STYLES, readArt } = require('./pictures');
 
 const LIMITS = { pages: 12, beats: 9, say: 700, opening: 6, html: 90_000 };
 const SPLIT = '===PAGE===';
@@ -33,8 +34,27 @@ const pageShape = `A page is one canvas and one or more beats. A beat is one thi
 "draw" tells the illustrator what the page looks like and, beat by beat, what happens on it: what is drawn, what moves, what gets circled, what the reader can touch and what changes when they do. Be concrete and visual, with the exact values and labels to write. Invent the picture this idea needs: a machine, a map, a queue of people, a balance scale, two runs racing, a timeline with a hole in it, a real chart with a note scribbled on the bad day. Do not fall back on boxes with bullet text.
 "uses" lists the evidence IDs (like "e1") whose real code appears on the page and the result IDs (like "d1") whose real data is plotted.`;
 
+// Only when an image model is switched on. pictures = { most, style }: how many for one story, and 'auto' or the reader's style.
+const pictureRules = ({ most, style }) => [
+  `Pictures
+An image model can paint up to ${most} ${most === 1 ? 'picture' : 'pictures'} for this whole story. The pen is the default and usually better: it is exact, it moves, the reader can touch it. Most stories need no picture at all, and a story that needs one rarely needs two.
+Ask for one only when all of these are true: the idea has a look or a physical shape that pen strokes cannot give; seeing it makes the idea land faster than boxes and arrows would; nothing in it has to be exact. Good reasons: several services or machines working together as one place, the inside of a mechanism cut open, a physical comparison with depth and weight, a cast of objects the whole story keeps coming back to.
+Never for a flowchart, sequence, tree, table, chart, timeline, state machine, code, screen or file layout. Never for decoration, and never for something that needs words or numbers in it.
+Your brief decides how good the picture is. The painter is a strong image model that follows a brief closely, but it has not seen the code. It gets this page's title and narration, your "look" for the whole story, and what you write here. Vague words give a stock picture; a precise brief gives one that could only belong to this story.
+Paint how the idea works, not its name. Before you write, settle three things: what the reader should suddenly understand, which physical thing behaves the same way, and which single moment shows it. The test: with its label covered, would the picture still show what the thing does? A phone for "the user", a mask for "role-play", saplings for a decision tree or a brain for "the model" fails it: that is clip art, so let the pen draw it or leave it out.
+A decision tree, for example, asks one question after another until an answer is left. The pen draws the real tree, with the real questions and one real row walking down it. If a picture would help at all, it is a wooden marble run whose little gates send each marble left or right into a few cups.
+To ask, add to the page where it first appears: "picture":{"kind":"cutout","style":"cutaway","why":"what the pen could not do here, in one sentence","idea":"Requests are let in at a steady pace, however many arrive at once, so the slow service behind the gate is never swamped. The crowd outside and the calm inside should be seen in the same glance.","parts":[{"name":"gateway","means":"the rate limiter in front of the payment service","look":"A narrow stone toll gate with its side wall cut away, seen slightly from above. Its striped barrier is half raised and one small wooden cart rolls through, while seven more are jammed wheel to wheel on the cobbles outside. Inside, a single keeper stamps one parcel at an uncluttered oak desk. A brass counterweight on a chain, the brightest thing in the picture, sets the pace of the barrier. Low evening light comes from the left and leaves the crowd in shadow and the desk warm."}]}
+"idea" is one to three sentences for the painter on what the reader has to understand, how the real thing works and what must stand out. Technical terms are fine here. "means" says in a few words what the object stands for.
+"look" is 60 to 120 words on what can be seen, as you would brief a good illustrator: the object and how its parts connect so that it would really work, the materials, the exact moment it is caught in, how many of each thing, what is brightest, the viewpoint, the light. One solid object and not a loose collection. Plain everyday words, because each is painted as it stands. Use the colours your story gives a meaning. Leave the drawing style to "style". No words, brand names or logos.
+kind "cutout": one object on its own, usually the best choice: one well-made thing beats a row of small ones.
+kind "sheet": 2 to 6 separate objects painted together and then cut apart, each with its own "name", "means" and a "look" of 25 to 50 words. Each becomes a piece of its own that can stand anywhere on the page, appear on its own beat, be joined by arrows, and be used again on later pages for free. Only for objects that have to move or stand apart; never add one to fill the sheet.
+kind "scene": one full illustration with its background, lying under the drawing; say in "look" what is in front, in the middle and behind, and which side stays empty for handwriting. For "cutout" and "scene" add "shape":"wide", "square" or "tall".
+"name" is one short lowercase word. Use it in "draw" to say where the piece stands and what happens to it on each beat. On later pages use the name again without asking again.`,
+  ...(style === 'auto' ? [`"style" is one of: ${Object.entries(STYLES).map(([id, s]) => `${id} (${s.hint})`).join(', ')}. Use one style for the whole story.`] : []),
+].join('\n');
+
 // again: one more look at the project's files is allowed.
-const writer = again => [
+const writer = (again, pictures) => [
   `You write a spoken, illustrated walkthrough in a reader's notebook. Return one JSON object and nothing else.`,
   evidenceRules,
   ...(again ? ['If a file you need is missing you may reply once with {"read":[{"file":"path exactly as listed","lines":[start,end]}]} instead; otherwise write the story now.'] : []),
@@ -42,9 +62,10 @@ const writer = again => [
   `When there are results
 "results" holds files from one or more runs, already measured on this machine: ranges, first and last values, and comparisons between runs. "firstDivergence" is the first row where two runs differ, and it is usually where the story turns: what happened right there, and how did a small difference grow? Follow cause to effect: which tiny change, which first decision it flipped, how that compounded, what the final numbers hide. Separate what caused the change from what merely moved with it. If the evidence cannot say why, make that the honest ending and say what to look at next.`,
   pageShape,
+  ...(pictures ? [pictureRules(pictures)] : []),
   `Shape
-{"title":"a title worth reading, at most 60 characters","look":"art direction for every page: the running example with its values, recurring characters or objects and how each is drawn, what each colour means in this story","opening":["3 to 5 beats, about 40 seconds in all, spoken over the title page before any drawing: set the scene, say what this thing is and what was normal, and raise the question"],"pages":[{"title":"short, at most 50 characters","beats":[{"say":"..."},{"say":"...","wait":"what to try, at most 90 characters"}],"draw":"...","uses":["e1","d1"]}],"ideas":["up to 3 questions this reader would want to ask next, at most 70 characters each"]}
-"wait" is optional and rare.`,
+{"title":"a title worth reading, at most 60 characters","look":"art direction for every page: the running example with its values, recurring characters or objects and how each is drawn, what each colour means in this story","opening":["3 to 5 beats, about 40 seconds in all, spoken over the title page before any drawing: set the scene, say what this thing is and what was normal, and raise the question"],"pages":[{"title":"short, at most 50 characters","beats":[{"say":"..."},{"say":"...","wait":"what to try, at most 90 characters"}],"draw":"...","uses":["e1","d1"]${pictures ? ',"picture":{...}' : ''}}],"ideas":["up to 3 questions this reader would want to ask next, at most 70 characters each"]}
+"wait" is optional and rare.${pictures ? ' "picture" is optional and rare.' : ''}`,
 ].join('\n\n');
 
 const kit = `The page
@@ -114,6 +135,15 @@ Reply in two parts. First one JSON object: {"title":"...","beats":[{"say":"...",
   evidenceRules, voiceRules, kit, taste, example,
 ].join('\n\n');
 
+const paintedRules = `Painted pictures
+"pictures" lists what has been painted for this story: its name, what it shows, its kind and shape. Place one with
+pen.image("gateway", x, y, w, h, opts)  It is fitted whole and centred inside that box, never stretched, and returns a thing like any other pen call: beat, until, delay, click, drag, pen.link, pen.mark, move and pulse all work. opts.label writes a name under it by hand. In pen.flow a node may have picture:"gateway".
+Put each name in quotes exactly as listed. There are no other pictures, and no <img>.
+You cannot see them. Point at a whole piece, never at a detail inside it by eye. They hold no words: every label, number and arrow is yours to write, beside the piece and not on it.
+A piece reads well at 150 to 320 px. A "scene" is a print that lies under everything else on the page: make it large (a wide one about 1100 by 619), and write over it only on a .paper or .sticky note or in a pen.box with fill:"card" and solid:true.
+Pictures and pen belong to one drawing. Let the pen do what changes: the value that travels, the queue that grows, the circle around what went wrong. Do not draw again what a picture already shows. Not every picture listed has to be on this page: use the ones its brief names.`;
+const illustrator = [artist, paintedRules].join('\n\n'), picturedAside = [aside, paintedRules].join('\n\n');
+
 // ---- Reading replies ----
 const text = (v, n) => (typeof v === 'string' ? v.replace(/\s*—\s*/g, ', ').replace(/\s+/g, ' ').trim().slice(0, n) : '');
 const list = (v, n) => (Array.isArray(v) ? v.slice(0, n) : []);
@@ -128,17 +158,23 @@ const readBeats = (beats, n = LIMITS.beats) => list(beats, n).map(b => {
 }).filter(b => b.say);
 const readUses = v => list(v, 12).filter(id => typeof id === 'string');
 
-function readScript(raw) {
+function readScript(raw, pictures = null) {
   const s = parseJson(raw);
   if (!s) return { ok: false, error: 'the story was not valid JSON' };
-  const pages = list(s.pages, LIMITS.pages).map((p, i) => ({ id: `p${i + 1}`, title: text(p?.title, 70) || `Page ${i + 1}`, beats: readBeats(p?.beats), draw: text(p?.draw, 3000), uses: readUses(p?.uses) })).filter(p => p.beats.length);
+  const taken = new Set(); // names are unique in the story
+  let asked = 0; // pictures kept so far
+  const pages = list(s.pages, LIMITS.pages).map((p, i) => {
+    const beats = readBeats(p?.beats), art = pictures && beats.length && asked < pictures.most ? readArt(p.picture, pictures, taken) : null;
+    if (art) asked++;
+    return { id: `p${i + 1}`, title: text(p?.title, 70) || `Page ${i + 1}`, beats, draw: text(p?.draw, 3000), uses: readUses(p?.uses), ...(art ? { art } : {}) };
+  }).filter(p => p.beats.length);
   const title = text(s.title, 90), opening = list(s.opening, LIMITS.opening).map(o => text(o?.say ?? o, LIMITS.say)).filter(Boolean);
   if (!title || !pages.length) return { ok: false, error: 'the story had no pages' };
   return { ok: true, payload: { title, look: text(s.look, 2000), opening: opening.length ? opening : [title], pages, ideas: list(s.ideas, 3).map(q => text(q, 90)).filter(Boolean) } };
 }
 
 // The reply so far, cut right after its first finished page, or null while there is none.
-function readFirstPage(raw) {
+function readFirstPage(raw, pictures) {
   const pages = /"pages"\s*:\s*\[\s*(?=\{)/.exec(raw);
   if (!pages) return null;
   let depth = 0, quoted = false;
@@ -146,15 +182,15 @@ function readFirstPage(raw) {
     const c = raw[i];
     if (quoted) { if (c === '\\') i++; else if (c === '"') quoted = false; } else if (c === '"') quoted = true;
     else if (c === '{') depth++;
-    else if (c === '}' && !--depth) { const s = readScript(raw.slice(0, i + 1) + ']}'); return s.ok ? s.payload : null; }
+    else if (c === '}' && !--depth) { const s = readScript(raw.slice(0, i + 1) + ']}', pictures); return s.ok ? s.payload : null; }
   }
   return null;
 }
 
 // While the writer may still ask for files, its reply is either that request or the script.
-function readScriptOrRequest(raw) {
+function readScriptOrRequest(raw, pictures) {
   const asked = readRequest(raw);
-  return asked.ok && asked.read.length ? asked : readScript(raw);
+  return asked.ok && asked.read.length ? asked : readScript(raw, pictures);
 }
 
 // A whole reply may be fenced, or carry a sentence before the first tag.
@@ -172,4 +208,4 @@ function readAside(raw) {
   return { ok: true, payload: { title: text(a.title, 70) || 'Your question', beats, uses: readUses(a.uses), html: page.ok ? page.payload : null } };
 }
 
-module.exports = { LIMITS, SPLIT, writer, artist, aside, readScript, readFirstPage, readScriptOrRequest, readPage, readAside };
+module.exports = { LIMITS, SPLIT, writer, artist, aside, illustrator, picturedAside, readScript, readFirstPage, readScriptOrRequest, readPage, readAside };

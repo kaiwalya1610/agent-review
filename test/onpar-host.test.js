@@ -1600,3 +1600,148 @@ test('tests run on a click only, and their result goes stale with the code', asy
   try { await r.act({ type: 'runTests' }); } finally { vs.workspace.isTrusted = true; }
   assert.equal(ran.length, 0);
 });
+
+// ---- Pictures in stories ----
+const DEFAULT_PICTURE_MODEL = 'google/gemini-nano-banana-3';
+// A project whose settings can be written, with the consent dialog answered by the test.
+async function pictureHost(t, conf = {}) {
+  const { r } = await project(), host = { r, conf, asked: 0, answer: undefined };
+  r.cfg = (key, fallback) => conf[key] ?? fallback;
+  const { getConfiguration } = vs.workspace, warn = vs.window.showWarningMessage, real = global.fetch;
+  t.after(() => { vs.workspace.getConfiguration = getConfiguration; vs.window.showWarningMessage = warn; global.fetch = real; r.story = r.storyTab = null; });
+  vs.workspace.getConfiguration = () => ({ get: k => conf[k], update: async (k, v) => { if (v === undefined) delete conf[k]; else conf[k] = v; } });
+  vs.window.showWarningMessage = async () => { host.asked++; return host.answer; };
+  return host;
+}
+
+test('picture settings: a key and consent are needed, and the key never reaches the page', async t => {
+  const host = await pictureHost(t), { r, conf } = host, KEY = 'agentReview.voice.openRouterKey', secrets = r.context.secrets;
+  const save = o => r.handleAi({ action: 'saveImages', enabled: true, model: '', style: 'auto', transparency: 'auto', perStory: 3, apiKey: '', ...o });
+
+  await save();
+  assert.deepEqual([host.asked, conf, r.aiNotice], [0, {}, 'Enter an OpenRouter API key first.']);
+  await save({ apiKey: 'sk-or-private', style: 'comic' });
+  assert.deepEqual([host.asked, conf, await secrets.get(KEY), r.aiNotice], [1, {}, undefined, 'Picture settings not changed.']);
+  host.answer = 'Use pictures';
+  await save({ apiKey: ' sk-or-private ', style: 'comic', perStory: 5 });
+  assert.deepEqual([host.asked, conf, await secrets.get(KEY)], [2, { 'images.enabled': true, 'images.style': 'comic', 'images.perStory': 5 }, 'sk-or-private']);
+  await save({ model: 'g/banana', style: 'nope', transparency: 'no', perStory: 99 });
+  assert.deepEqual([host.asked, conf['images.model'], conf['images.style'], conf['images.transparency'], conf['images.perStory']], [2, 'g/banana', 'comic', undefined, 5], 'what is not allowed is ignored; asked once');
+  await save();
+  assert.equal('images.model' in conf, false, 'blank goes back to the default');
+
+  const ai = await r.getAiState();
+  assert.deepEqual([ai.images.enabled, ai.images.hasKey, ai.images.model], [true, true, DEFAULT_PICTURE_MODEL]);
+  assert.deepEqual(ai.images.styles[0], { id: 'auto', label: 'Let the writer choose' });
+  assert.doesNotMatch(JSON.stringify(ai), /sk-or-private/);
+
+  Object.assign(conf, { 'images.style': 'toString', 'images.transparency': 7, 'images.perStory': 'lots', 'images.model': '  ' });
+  assert.deepEqual(await r.imageOptions(), { apiKey: 'sk-or-private', model: DEFAULT_PICTURE_MODEL, style: 'auto', transparency: 'auto', most: 3 });
+  for (const [set, used] of [[99, 8], [0, 1], [2.6, 3]]) { conf['images.perStory'] = set; assert.equal((await r.imageOptions()).most, used); }
+
+  await r.handleAi({ action: 'clearVoiceKey' });
+  assert.deepEqual([conf['images.enabled'], await secrets.get(KEY), await r.imageOptions()], [undefined, undefined, null]);
+});
+
+test('a picture that cannot be made never stops a story, and painting gives up', async t => {
+  const { r, conf } = await pictureHost(t), sent = [];
+  const art = { kind: 'cutout', style: 'notebook', shape: 'square', seeThrough: true, parts: [{ name: 'box', look: 'a box' }] };
+  const png = Buffer.from('89504e470d0a1a0a', 'hex');
+  const good = { ok: true, json: async () => ({ data: [{ b64_json: png.toString('base64') }] }) };
+  const bad = status => ({ ok: false, status, json: async () => ({ error: { message: 'No.' } }) });
+  let replies = [], calls = 0;
+  global.fetch = async () => { calls++; const next = replies.shift(); if (next instanceof Error) throw next; return next; };
+  r.imageModels = [{ id: 'listed/so-none-is-fetched', seeThrough: false, ratios: [], formats: [] }];
+  const start = () => { calls = 0; sent.length = 0; r.storyTab = { send: m => sent.push(m) }; return r.story = {}; };
+  const signal = new AbortController().signal, paint = story => r.paintPicture(story, art, signal);
+
+  assert.equal(await paint(start()), null);
+  assert.equal(calls, 0, 'off: no request');
+  conf['images.enabled'] = true;
+  assert.equal(await paint(start()), null);
+  assert.equal(calls, 0, 'no key: no request');
+  await r.context.secrets.store('agentReview.voice.openRouterKey', 'sk-or-private');
+
+  let story = start(); replies = [bad(402)];
+  assert.deepEqual([await paint(story), await paint(story), calls], [null, null, 1]);
+  assert.deepEqual(sent, [{ type: 'notice', text: 'OpenRouter: No. Drawing by hand instead.' }]);
+
+  story = start(); replies = [bad(500), good, bad(500), bad(500)];
+  const got = [];
+  for (let i = 0; i < 5; i++) got.push(await paint(story));
+  assert.deepEqual([got, calls, sent.length], [[null, png, null, null, null], 4, 1], 'a success starts the count again');
+
+  // Switched off while the list of models is being fetched.
+  const list = r.listImageModels;
+  r.listImageModels = async () => { conf['images.enabled'] = false; return r.imageModels; };
+  assert.deepEqual([await paint(start()), calls], [null, 0]);
+  Object.assign(r, { listImageModels: list }); conf['images.enabled'] = true;
+
+  const stop = new AbortController(); story = start(); stop.abort(); replies = [new Error('gone')];
+  await assert.rejects(r.paintPicture(story, art, stop.signal), /gone/);
+  assert.deepEqual([story.unpainted, sent.length], [undefined, 0]);
+});
+
+test('the pictures of one story stay under 50 cents, whatever the model costs', async t => {
+  const { r } = await pictureHost(t, { 'images.enabled': true }), png = Buffer.from('89504e470d0a1a0a', 'hex').toString('base64');
+  const art = { kind: 'cutout', style: 'notebook', shape: 'square', seeThrough: true, parts: [{ name: 'box', look: 'a box' }] };
+  await r.context.secrets.store('agentReview.voice.openRouterKey', 'sk-or-private');
+  r.imageModels = [{ id: 'listed/so-none-is-fetched', seeThrough: false, ratios: [], formats: [], sizes: [] }];
+  for (const [cost, most] of [[.05, 8], [.134, 3], [.24, 2], [undefined, 3]]) {
+    let calls = 0; const story = r.story = {};
+    global.fetch = async () => { calls++; return { ok: true, json: async () => ({ data: [{ b64_json: png }], usage: { cost } }) }; };
+    for (let i = 0; i < 8; i++) await r.paintPicture(story, art, new AbortController().signal);
+    assert.equal(calls, most, `at ${cost}`);
+    assert.ok(story.spent <= .5, `spent ${story.spent}`);
+  }
+});
+
+test('a story is told which pictures it may ask for, never the key', async t => {
+  const { r } = await storyHost(), real = global.fetch, own = r.cfg.bind(r), conf = {}, given = [];
+  t.after(() => { global.fetch = real; });
+  global.fetch = async () => { throw new Error('no network in tests'); };
+  r.cfg = (key, fallback) => key.startsWith('images.') ? conf[key] ?? fallback : own(key, fallback);
+  await r.context.secrets.store('agentReview.voice.openRouterKey', 'sk-or-private');
+  const newStory = r.newStory.bind(r);
+  r.newStory = (...a) => { const story = newStory(...a), begin = story.begin; story.begin = how => { given.push(how.pictures); return begin(how); }; return story; };
+  await askStory({ r, change: () => r.changes[0] });
+  conf['images.enabled'] = true;
+  await askStory({ r, change: () => r.changes[0] });
+  assert.deepEqual(given, [null, { most: 3, style: 'auto', transparency: 'auto' }]);
+});
+
+test('a story with a picture is told, saved and opened again without paying twice', async t => {
+  const p = await storyHost(), { r } = p, real = global.fetch, own = r.cfg.bind(r), png = Buffer.from('89504e470d0a1a0a', 'hex'), conf = { 'images.enabled': true };
+  t.after(() => { global.fetch = real; });
+  let painted = 0;
+  global.fetch = async url => {
+    if (!String(url).endsWith('/images')) return { ok: true, json: async () => ({ data: [] }) };
+    painted++;
+    return { ok: true, json: async () => ({ data: [{ b64_json: png.toString('base64') }] }) };
+  };
+  r.cfg = (key, fallback) => key.startsWith('images.') ? conf[key] ?? fallback : own(key, fallback);
+  await r.context.secrets.store('agentReview.voice.openRouterKey', 'sk-or-private');
+  const script = { ...STORY, pages: STORY.pages.map((x, i) => (i ? x : { ...x, picture: { kind: 'sheet', style: 'comic', why: 'the pen cannot', parts: [{ name: 'gateway', look: 'a gate' }, { name: 'queue', look: 'a line' }] } })) };
+  const isWriter = i => /\nPictures\n/.test(i), isArtist = i => i.startsWith(artist);
+  h.reply = packet => isWriter(packet.instructions) ? script : isArtist(packet.instructions) ? `<script>pen.image('gateway', 0, 0, 9, 9)</script>` : ANSWER;
+  await askStory(p);
+  const tab = h.panels.at(-1), first = x => got(x, 'page').find(m => m.scene === 'p1');
+  tab.say({ type: 'ready' });
+  await until(() => first(tab));
+  assert.deepEqual([painted, first(tab).pictures.length, first(tab).pictures[0].names], [1, 1, ['gateway', 'queue']]);
+  assert.deepEqual(Buffer.from(first(tab).pictures[0].bytes), png);
+  await until(() => got(tab, 'page').length >= 3);
+  assert.ok(h.packets.every(x => !x.includes('sk-or-private')));
+
+  await r.saveStory(r.story);
+  await until(() => r.wt.project().saved.length === 1);
+  const [{ id }] = r.wt.project().saved;
+  await r.handleWalkthrough({ action: 'resumeReview', end: true });
+  await r.handleWalkthrough({ action: 'openSaved', id });
+  const again = h.panels.at(-1);
+  again.say({ type: 'ready' });
+  await until(() => first(again));
+  assert.notEqual(again, tab);
+  assert.deepEqual(Buffer.from(first(again).pictures[0].bytes), png);
+  assert.equal(painted, 1);
+});

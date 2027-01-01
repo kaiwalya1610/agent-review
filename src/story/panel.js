@@ -54,6 +54,7 @@ function pageHtml({ nonce, asset, source }) {
     <form id="ask"><label class="sr" for="question">Ask about this</label><input id="question" type="text" maxlength="600" autocomplete="off" placeholder="Stop me and ask"><button id="sendAsk">Ask</button></form>
   </div>
 </footer>
+<script nonce="${nonce}" src="${asset('cutout.js')}"></script>
 <script nonce="${nonce}" src="${asset('notebook.js')}"></script></body></html>`;
 }
 

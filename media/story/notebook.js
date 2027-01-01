@@ -14,11 +14,37 @@
   let unanswered = false; // a question failed, and the reader has not closed the message yet
   let pinned = false; // the lines on the page are pinned in the file
   const undrawn = new Set(); // pages the reader chose to hear without their drawing
-  const clips = new Map(), frames = new Map(), marks = new Map();
+  const clips = new Map(), frames = new Map(), marks = new Map(), cuts = new Map();
 
   const scene = () => scenes[at.s], beat = () => scene()?.beats[at.b];
   const keyOf = (sc, b) => `${sc.id}:${b}`;
   const isDark = () => document.body.matches('.vscode-dark,.vscode-high-contrast:not(.vscode-high-contrast-light)');
+
+  // ---- Painted pictures ----
+  // The locked page cannot open a blob: of this one, so each piece travels inside it as a data: URL.
+  const MOST_PIXELS = 2048; // along the longer side: more than a page can show
+  async function cutUp(pic) {
+    const image = await createImageBitmap(new Blob([pic.bytes])), canvas = el('canvas'), g = canvas.getContext('2d', { willReadFrequently: true });
+    const scale = Math.min(1, MOST_PIXELS / Math.max(image.width, image.height));
+    canvas.width = Math.round(image.width * scale); canvas.height = Math.round(image.height * scale);
+    g.drawImage(image, 0, 0, canvas.width, canvas.height);
+    return cutout.cutPieces(g.getImageData(0, 0, canvas.width, canvas.height), { ...pic, count: pic.names.length }).map(p => {
+      if (!p) return null;
+      canvas.width = p.width; canvas.height = p.height;
+      g.putImageData(new ImageData(p.data, p.width, p.height), 0, 0);
+      return { src: canvas.toDataURL('image/webp', .92), w: p.width, h: p.height, kind: pic.kind, cut: p.cut };
+    });
+  }
+  // The pieces a page names, by name. A picture is cut once; one that cannot be read leaves its names empty.
+  async function picturesFor(html, sent) {
+    const found = {};
+    for (const pic of sent) {
+      if (!cuts.has(pic.id)) cuts.set(pic.id, cutUp(pic).catch(() => []));
+      const parts = await cuts.get(pic.id);
+      pic.names.forEach((name, i) => { if ([`"${name}"`, `'${name}'`, `\`${name}\``].some(q => html.includes(q))) found[name] = parts[i] || null; });
+    }
+    return found;
+  }
 
   // ---- Pages ----
   // A page also keeps the notebook's own policy, whose nonce would let its scripts import() from anywhere. This one has no
@@ -37,7 +63,7 @@
       n.removeAttribute(a.name);
     }
     const tag = code => `<script nonce="${NONCE}">${code.replace(/<\/(script)/gi, '<\\/$1').replace(/<!--/g, '<\\!--')}</scr` + 'ipt>';
-    const boot = JSON.stringify({ beat: -1, beats: sc.beats.length, code: sc.page.code, data: sc.page.data, reduced: calm }).replace(/</g, '\\u003c');
+    const boot = JSON.stringify({ beat: -1, beats: sc.beats.length, code: sc.page.code, data: sc.page.data, pictures: sc.page.pictures, reduced: calm }).replace(/</g, '\\u003c');
     const mono = getComputedStyle(document.body).getPropertyValue('--vscode-editor-font-family') || '';
     return `<!doctype html><html lang="en" class="${isDark() ? 'dark' : ''}"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${LOCK}"><title>${sc.title.replace(/[<&]/g, ' ')}</title><style>${kit.fonts}\n${kit.css}\n:root{--mono:${mono.replace(/[<>{};]/g, '') || 'Fira Code'},Menlo,monospace}</style>`
       + inert([...page.head.querySelectorAll('style')].map(s => s.outerHTML).join('')) + `</head><body><div id="page">${inert(page.body.innerHTML)}</div>`
@@ -432,7 +458,7 @@
   $('redraw').onclick = () => {
     const sc = scene();
     if (!sc || sc.cover || sc.redrawing) return;
-    sc.redrawing = true; sc.failed = ''; sc.page = null;
+    sc.redrawing = true; sc.failed = ''; sc.page = null; sc.sent = (sc.sent || 0) + 1; // a page still being cut is stale
     undrawn.delete(sc.id); drop(sc.id); stopTrack(); showPage();
     post({ type: 'redraw', scene: sc.id });
   };
@@ -561,11 +587,17 @@
     page(m) {
       const sc = scenes.find(s => s.id === m.scene);
       if (!sc) return;
-      sc.redrawing = false;
-      sc.failed = m.failed || '';
-      sc.page = { html: m.html, code: m.code, data: m.data };
-      keepNear();
-      if (sc === scene() && !frames.get(sc.id)?.old) showPage(true);
+      const sent = sc.sent = (sc.sent || 0) + 1;
+      const set = pictures => {
+        sc.redrawing = false;
+        sc.failed = m.failed || '';
+        sc.page = { html: m.html, code: m.code, data: m.data, pictures };
+        keepNear();
+        if (sc === scene() && !frames.get(sc.id)?.old) showPage(true);
+      };
+      if (!m.pictures?.length) return set({});
+      // Cutting takes a moment. A newer page, a redraw or another story may have come meanwhile.
+      picturesFor(m.html, m.pictures).then(found => { if (sc.sent === sent && scenes.includes(sc)) set(found); });
     },
     clip(m) {
       clips.set(m.key, m.audio ? { url: URL.createObjectURL(new Blob([m.audio], { type: 'audio/wav' })) } : {});

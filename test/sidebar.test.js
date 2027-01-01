@@ -1174,6 +1174,48 @@ test('the voice card edits, saves and plays the walkthrough voice', () => {
   assert.equal(p.byKey('ai|voice|local').tag, 'input', 'without a list the name is typed');
 });
 
+test('the pictures card saves the settings, asks for a key and keeps what is being edited', () => {
+  const p = page(); p.draw(state()); p.key('4');
+  const images = { enabled: false, model: 'g/lite', models: null, style: 'auto', styles: [{ id: 'auto', label: 'Let the writer choose' }, { id: 'comic', label: 'Comic' }], transparency: 'auto', perStory: 3, hasKey: false };
+  const ai = o => ({ kind: 'ai', trusted: true, providers: [], chain: [], images: { ...images, ...o } });
+  const choose = (key, value) => { const n = p.byKey(key); n.value = value; n.onchange(); };
+  const tick = on => { const n = p.byKey('ai|images|enabled'); n.checked = on; n.onchange(); };
+  p.draw(ai());
+  assert.equal(p.byKey('ai|images|model'), undefined);
+  assert.equal(p.byKey('ai|images|clearKey'), undefined);
+  tick(true);
+  assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'loadImageModels' });
+  assert.equal(p.byKey('ai|images|model').tag, 'input', 'without a list the name is typed');
+  assert.match(p.root.textContent, /Each picture costs credits/);
+  const before = p.sent.length;
+  p.clickKey('ai|images|save');
+  assert.equal(p.sent.length, before, 'nothing is sent without a key');
+  assert.match(p.root.textContent, /Enter an OpenRouter API key first/);
+  p.type(p.byKey('ai|images|key'), 'sk-or-1'); choose('ai|images|style', 'comic'); choose('ai|images|perStory', '5');
+  p.draw(ai()); // a late update keeps what is being edited
+  assert.deepEqual([p.byKey('ai|images|enabled').checked, p.byKey('ai|images|style').value, p.byKey('ai|images|perStory').value], [true, 'comic', '5']);
+  p.clickKey('ai|images|save');
+  assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'saveImages', enabled: true, model: 'g/lite', style: 'comic', transparency: 'auto', perStory: 5, apiKey: 'sk-or-1' });
+  p.draw(ai({ enabled: true, hasKey: true }));
+  assert.equal(p.byKey('ai|images|key').value, '', 'the key does not stay on the page');
+
+  const models = [{ id: 'g/banana', seeThrough: true }, { id: 'g/banana:batch', seeThrough: true }, { id: 'g/lite', seeThrough: false }];
+  p.draw(ai({ enabled: true, hasKey: true, models }));
+  assert.deepEqual(p.byKey('ai|images|model').kids.map(o => o.textContent), ['g/banana \u00b7 see-through by itself', 'g/lite']);
+  assert.match(p.root.textContent, /This model paints a background/);
+  choose('ai|images|model', 'g/banana');
+  assert.match(p.root.textContent, /This model leaves the background out by itself/);
+  choose('ai|images|transparency', 'cutout');
+  assert.match(p.root.textContent, /This model paints a background/);
+  choose('ai|images|transparency', 'opaque');
+  assert.doesNotMatch(p.root.textContent, /This model (paints|leaves)/);
+  p.clickKey('ai|images|save');
+  p.draw(ai({ enabled: true, hasKey: true, models, model: 'my/own' }));
+  assert.match(p.byKey('ai|images|model').textContent, /my\/own \(not listed\)/);
+  p.clickKey('ai|images|clearKey');
+  assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'clearVoiceKey' });
+});
+
 test('the Story or Code tour choice is remembered, and only Story adds a format to the question', () => {
   const p = page(); p.draw(state({ groups: [] })); wtDraw(p);
   const ask = q => { p.type(p.byKey('wt|ask'), q); p.byKey('wt|go').onclick(); return p.sent.at(-1); };

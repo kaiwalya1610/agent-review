@@ -187,6 +187,66 @@
           "default": "en_paul_neutral",
           "scope": "application",
           "description": "Voice of the OpenRouter model. Each model has its own; the AI tab lists them. Empty for a model without voices."
+        },
+        "agentReview.images.enabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Let stories ask an OpenRouter image model for a picture where a drawing is not enough. What is sent is a brief for the picture, with the story's title and art direction and the title and narration of its page. The AI wrote all of it from your code, result files and question, and known secrets are removed. Each picture costs credits. It needs the same OpenRouter key as the voice."
+        },
+        "agentReview.images.model": {
+          "type": "string",
+          "default": "google/gemini-nano-banana-3",
+          "scope": "application",
+          "description": "OpenRouter image model that paints the pictures of a story."
+        },
+        "agentReview.images.style": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "notebook",
+            "isometric",
+            "cutaway",
+            "blueprint",
+            "papercraft",
+            "comic"
+          ],
+          "enumDescriptions": [
+            "The writer of the story chooses.",
+            "A hand-drawn ink and watercolour sketch from a notebook.",
+            "An isometric miniature, like a small tabletop model.",
+            "A cutaway that shows the working parts inside.",
+            "A fine blue engineering drawing.",
+            "A model of cut and folded card.",
+            "A clean comic drawing with bold outlines."
+          ],
+          "default": "auto",
+          "scope": "application",
+          "description": "How the pictures of a story look."
+        },
+        "agentReview.images.transparency": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "cutout",
+            "opaque"
+          ],
+          "enumDescriptions": [
+            "The model leaves the background out if it can (for example google/gemini-nano-banana-3). Otherwise Vetted cuts it out on this computer.",
+            "Always painted on one flat colour and cut out on this computer.",
+            "Pictures keep a paper background. A picture with several objects is still cut into pieces."
+          ],
+          "default": "auto",
+          "scope": "application",
+          "description": "Whether the pictures are see-through."
+        },
+        "agentReview.images.perStory": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 8,
+          "scope": "application",
+          "description": "Most pictures one story may ask for."
         }
       }
     },

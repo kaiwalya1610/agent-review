@@ -71,7 +71,7 @@
     for (const m of moments) {
       if (!m.done && beat >= m.n) { m.done = true; m.show({ instant }); } else if (m.done && beat < m.n) { m.done = false; m.undo?.(); }
     }
-    if (from === -1 && !instant) for (const g of svg.querySelectorAll(':scope > g:not([data-beat])')) if (g.inkIn && !still()) g.inkIn(); // the page waited unseen; draw it now
+    if (from === -1 && !instant) for (const g of [art, svg].flatMap(s => [...s.querySelectorAll(':scope > g:not([data-beat])')])) if (g.inkIn && !still()) g.inkIn(); // the page waited unseen; draw it now
     if (from !== next || instant) for (const fn of listeners) fn(story.beat, { instant: !!instant });
     tidy();
     if (mounted && beat >= 0) post('code', { beat, cards: showing() });
@@ -210,6 +210,18 @@
   function makePen(svg, defaults = {}) {
     const rc = window.rough.svg(svg);
     const root = defaults.into || svg;
+    // Where this pen puts a scene: behind the page. A layer has its own group there, on the same beats.
+    let behind = null;
+    function back() {
+      if (!art.parentElement) page.insertBefore(art, page.childNodes[0]); // only a page with a scene has this layer
+      if (!defaults.into) return art;
+      if (!behind) {
+        behind = svgEl('g');
+        art.append(behind);
+        if (root.dataset.beat != null) { behind.dataset.beat = root.dataset.beat; place(behind, true); }
+      }
+      return behind;
+    }
 
     const look = o => ({
       stroke: paint(o.color || 'ink'), strokeWidth: o.width || 2.3, roughness: o.rough ?? 1, bowing: 1.1, seed: o.seed || ++seed,
@@ -218,10 +230,10 @@
     });
 
     // Every drawn thing is one group. It knows its box, so arrows can find it and marks can circle it.
-    function item(box, o, build) {
+    function item(box, o, build, into = root) {
       const g = svgEl('g'), it = { g, box, links: [], at: [0, 0] };
       build(g);
-      root.append(g);
+      into.append(g);
       g.inkIn = () => inkIn(g, o);
       if (o.id) g.id = o.id;
       if (o.beat != null) { g.dataset.beat = o.until != null ? `${o.beat}-${o.until}` : o.beat; place(g, true); if (g.placed && defaults.still !== true && mounted) enter(g); }
@@ -267,6 +279,8 @@
         const len = p.getTotalLength() || 1;
         p.animate([{ strokeDasharray: `${len} ${len}`, strokeDashoffset: len }, { strokeDasharray: `${len} ${len}`, strokeDashoffset: 0 }], { duration: Math.max(180, part * 1.5), delay, easing: 'cubic-bezier(.45,.05,.4,1)', fill: 'backwards' });
       });
+      // A painted picture settles in, with the border of a print.
+      for (const n of g.querySelectorAll('image,.mat')) n.animate([{ opacity: 0, scale: .92 }, { opacity: 1, scale: 1 }], { duration: 420, delay: wait, easing: 'ease-out', fill: 'backwards' });
       for (const t of g.querySelectorAll('foreignObject')) t.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 260, delay: wait + (paths.length ? total * .55 : 0), fill: 'backwards' });
     }
 
@@ -299,6 +313,22 @@
       box: (x, y, w, h, t, o) => { const [text, opt] = shape(t, o); return item({ x, y, w, h }, { name: text, ...opt }, g => { g.classList.add('shape'); g.append(under(rc.rectangle(x, y, w, h, look(opt)), opt)); label(g, x, y, w, h, text, opt); }); },
       oval: (cx, cy, w, h, t, o) => { const [text, opt] = shape(t, o); return item({ x: cx - w / 2, y: cy - h / 2, w, h }, { name: text, ...opt }, g => { g.classList.add('shape'); g.append(under(rc.ellipse(cx, cy, w, h, look(opt)), opt)); label(g, cx - w * .39, cy - h * .37, w * .78, h * .74, text, opt); }); },
       diamond: (cx, cy, w, h, t, o) => { const [text, opt] = shape(t, o); return item({ x: cx - w / 2, y: cy - h / 2, w, h, diamond: true }, { name: text, ...opt }, g => { g.classList.add('shape'); g.append(under(rc.polygon([[cx, cy - h / 2], [cx + w / 2, cy], [cx, cy + h / 2], [cx - w / 2, cy]], look(opt)), opt)); label(g, cx - w * .3, cy - h * .3, w * .6, h * .6, text, opt); }); },
+      // A piece of a painted picture, whole and centred in x, y, w, h, with its label under it.
+      image(name, x, y, w, h, o = {}) {
+        const pic = boot.pictures[name];
+        if (pic === undefined) throw missing('picture', name, boot.pictures);
+        if (!pic) return pen.box(x, y, w, h, o.label || name, o);
+        const under = o.label ? 34 : 0, fit = Math.min(w / pic.w, (h - under) / pic.h), pw = pic.w * fit, ph = pic.h * fit;
+        const px = x + (w - pw) / 2, py = y + (h - under - ph) / 2, rim = pic.cut ? 0 : 9, scene = pic.kind === 'scene';
+        const box = { x: px - rim, y: py - rim, w: pw + 2 * rim, h: ph + 2 * rim + under };
+        return item(box, { name: o.label || name, ...o }, g => {
+          g.classList.add(pic.cut ? 'cutout' : 'print');
+          if (!scene) g.classList.add('shape');
+          if (rim) g.append(svgEl('rect', { class: 'mat', x: px - rim, y: py - rim, width: pw + 2 * rim, height: ph + 2 * rim, fill: 'var(--card)' }));
+          g.append(svgEl('image', { href: pic.src, x: px, y: py, width: pw, height: ph, role: 'img', 'aria-label': o.label || name }));
+          words(g, x, py + ph + rim, w, under, o.label, { ...o, size: 20 });
+        }, scene ? back() : root);
+      },
       // x, y is the top left corner. With no width the line does not wrap.
       text(x, y, text, o = {}) {
         const opts = { align: 'left', top: true, words: true, size: 24, oneLine: !o.w, ...o }, box = { x, y, w: o.w || W, h: o.h || H };
@@ -381,7 +411,7 @@
         root.append(g);
         if (o.beat != null) { g.dataset.beat = o.until != null ? `${o.beat}-${o.until}` : o.beat; place(g, true); }
         const sub = makePen(svg, { into: g, still: o.still !== false });
-        return Object.assign(sub, { g, clear() { g.replaceChildren(); seed = 7; return sub; } });
+        return Object.assign(sub, { g, clear() { g.replaceChildren(); sub.clearBehind(); seed = 7; return sub; } });
       },
       on: (el, o) => makePen(el, o),
     };
@@ -408,6 +438,7 @@
       return node;
     }
     pen.rect = pen.box;
+    pen.clearBehind = () => behind?.replaceChildren();
     return pen;
   }
 
@@ -449,7 +480,9 @@
       for (const n of list) {
         const along = (r + .5) / ranks.length, side = pos.get(n.id), cx = x + (across ? along : side) * w, cy = y + (across ? side : along) * h;
         const o = { size, beat: rest.beat, ...n, id: undefined, label: undefined }, text = n.text ?? n.label;
-        out[n.id] = n.kind === 'decision' ? pen.diamond(cx, cy, bw * 1.16, bh * 1.35, text, { color: 'orange', ...o })
+        const iw = Math.min(250, cw * .82), ih = Math.min(210, ch * .92);
+        out[n.id] = n.picture ? pen.image(n.picture, cx - iw / 2, cy - ih / 2, iw, ih, { ...o, label: text })
+          : n.kind === 'decision' ? pen.diamond(cx, cy, bw * 1.16, bh * 1.35, text, { color: 'orange', ...o })
           : n.kind === 'end' ? pen.oval(cx, cy, bw, bh, text, { fill: 'pencil', ...o }) : pen.box(cx - bw / 2, cy - bh / 2, bw, bh, text, o);
       }
     });
@@ -565,6 +598,7 @@
   let mounted = false, held = [];
   const svg = svgEl('svg', { id: 'ink', viewBox: `0 0 ${W} ${H}`, 'aria-hidden': 'false' });
   page.append(svg);
+  const art = svgEl('svg', { id: 'pen-scenes', viewBox: `0 0 ${W} ${H}` });
   window.pen = makePen(svg);
   document.addEventListener('pointerdown', () => { story.poked = true; }, true);
 
@@ -618,14 +652,15 @@
   function reach() {
     let right = W, bottom = H;
     for (const n of page.querySelectorAll('*')) {
-      if (n.closest('real-code ol') || n.tagName === 'SCRIPT' || n.tagName === 'STYLE' || n.id === 'ink') continue;
+      if (n.closest('real-code ol') || n.tagName === 'SCRIPT' || n.tagName === 'STYLE' || n.id === 'ink' || n.id === 'pen-scenes') continue;
+      if (n.closest('#pen-scenes') && /^(g|rect)$/i.test(n.tagName)) continue; // the rim of a full-page scene must not shrink the page
       const b = n.getBoundingClientRect();
       if (!b.width || !b.height || b.width > 4000) continue;
       right = Math.max(right, b.right); bottom = Math.max(bottom, b.bottom);
     }
     return { w: Math.min(Math.ceil(right), 1920), h: Math.min(Math.ceil(bottom), 1080) };
   }
-  const inked = () => [...page.querySelectorAll('path,line,circle,rect,foreignObject,img,canvas,real-code,button,input')].length + page.innerText.trim().length;
+  const inked = () => [...page.querySelectorAll('path,line,circle,rect,image,foreignObject,img,canvas,real-code,button,input')].length + page.innerText.trim().length;
   // The page's own script measures words, so it runs once the handwriting is loaded. It may still wait for "load" itself.
   const waiting = [];
   for (const target of [window, document]) {

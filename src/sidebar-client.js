@@ -1585,20 +1585,20 @@ function client() {
     }
   }
 
+  function pick(label, key, value, options, onPick) {
+    const wrap = el('label', 'ai-field'), box = el('select', '');
+    wrap.append(el('span', 'small dim', label), box);
+    box.dataset.key = key;
+    for (const [id, text] of options) { const o = el('option', '', text); o.value = id; o.selected = id === value; box.append(o); }
+    box.value = value;
+    box.onchange = () => onPick(box.value);
+    return wrap;
+  }
+
   function voiceCard(v, checkRow, field) {
     const d = ui.aiDrafts.voice || (ui.aiDrafts.voice = { apiKey: '' });
     if (!d.touched) Object.assign(d, { engine: v.engine, localVoice: v.localVoice, model: v.model, voice: v.voice });
     const set = (k, value) => { d.touched = true; d[k] = value; };
-    const pick = (label, key, value, options, onPick) => {
-      const wrap = el('label', 'ai-field'), box = el('select', '');
-      wrap.append(el('span', 'small dim', label), box);
-      box.dataset.key = key;
-      for (const [id, text] of options) { const o = el('option', '', text); o.value = id; o.selected = id === value; box.append(o); }
-      box.value = value;
-      box.onchange = () => onPick(box.value);
-      return wrap;
-    };
-
     const card = el('section', `ai-card ai-voice${v.enabled ? ' on' : ''}`);
     card.setAttribute('aria-label', 'Walkthrough voice');
     const form = el('div', 'ai-form');
@@ -1649,6 +1649,50 @@ function client() {
     if (v.hasKey && d.engine === 'openrouter') bar.append(localBtn('Clear key', 'line small', 'ai|voice|clearKey', 'Remove the saved OpenRouter key and use this computer\u2019s voice', () => { d.touched = false; postAi('clearVoiceKey'); }));
     form.append(bar);
     card.append(el('strong', '', 'Walkthrough voice'), form);
+    return card;
+  }
+
+  function picturesCard(v, checkRow, field) {
+    const d = ui.aiDrafts.images || (ui.aiDrafts.images = { apiKey: '' });
+    if (!d.touched) Object.assign(d, { enabled: v.enabled, model: v.model, style: v.style, transparency: v.transparency, perStory: v.perStory });
+    const set = (k, value) => { d.touched = true; d[k] = value; };
+
+    const card = el('section', `ai-card ai-voice${v.enabled ? ' on' : ''}`);
+    card.setAttribute('aria-label', 'Story pictures');
+    const form = el('div', 'ai-form');
+    form.append(checkRow('ai|images|enabled', 'Paint a picture where a drawing is not enough', d.enabled, on => { set('enabled', on); d.error = ''; renderAi(); }));
+    if (d.enabled) {
+      form.append(
+        el('p', 'small dim', 'A description of the picture, written from your code, result files and question, is sent to OpenRouter, with known secrets removed. Each picture costs credits.'),
+        field(v.hasKey ? 'OpenRouter API key (saved in SecretStorage, shared with the voice)' : 'OpenRouter API key (stored in SecretStorage, shared with the voice)', 'ai|images|key', d.apiKey, v.hasKey ? 'Leave blank to keep saved key' : 'sk-or-\u2026', x => { set('apiKey', x); }, 'password'),
+      );
+      if (!v.models && !ui.imageModelsAsked) { ui.imageModelsAsked = true; postAi('loadImageModels'); }
+      const models = (v.models || []).filter(m => !m.id.endsWith(':batch'));
+      const model = models.find(m => m.id === d.model);
+      if (models.length) {
+        const ids = models.map(m => [m.id, m.seeThrough ? `${m.id} \u00b7 see-through by itself` : m.id]);
+        if (!model) ids.unshift([d.model, d.model ? `${d.model} (not listed)` : 'Choose a model']);
+        form.append(pick('Model', 'ai|images|model', d.model, ids, x => { set('model', x); renderAi(); }));
+      } else form.append(field('Model', 'ai|images|model', d.model, 'Blank uses the default', x => set('model', x)));
+      if (model && d.transparency !== 'opaque') form.append(el('p', 'small dim', model.seeThrough && d.transparency !== 'cutout' ? 'This model leaves the background out by itself.' : 'This model paints a background. Vetted cuts it out on this computer.'));
+      form.append(
+        pick('Style', 'ai|images|style', d.style, v.styles.map(x => [x.id, x.label]), x => set('style', x)),
+        pick('Background', 'ai|images|transparency', d.transparency, [['auto', 'See-through when it can be'], ['cutout', 'Always cut out here'], ['opaque', 'Keep a paper background']], x => { set('transparency', x); renderAi(); }),
+        pick('Most pictures in one story', 'ai|images|perStory', String(d.perStory), [1, 2, 3, 4, 5, 6, 7, 8].map(n => [String(n), String(n)]), x => set('perStory', Number(x))),
+      );
+    }
+
+    if (d.error) { const e = el('div', 'small ai-test no', d.error); e.setAttribute('role', 'alert'); form.append(e); }
+    const bar = el('div', 'bar');
+    bar.append(localBtn('Save', 'main small', 'ai|images|save', 'Save picture settings', () => {
+      if (d.enabled && !v.hasKey && !d.apiKey.trim()) { d.error = 'Enter an OpenRouter API key first.'; renderAi(); return; }
+      const payload = { enabled: d.enabled, model: d.model, style: d.style, transparency: d.transparency, perStory: d.perStory, apiKey: d.enabled ? d.apiKey : '' };
+      Object.assign(d, { apiKey: '', touched: false, error: '' });
+      postAi('saveImages', payload);
+    }));
+    if (v.hasKey) bar.append(localBtn('Clear key', 'line small', 'ai|images|clearKey', 'Remove the saved OpenRouter key, which the voice uses too', () => { d.touched = false; postAi('clearVoiceKey'); }));
+    form.append(bar);
+    card.append(el('strong', '', 'Story pictures'), form);
     return card;
   }
 
@@ -1743,6 +1787,7 @@ function client() {
     };
 
     if (s.voice) box.append(voiceCard(s.voice, checkRow, field));
+    if (s.images) box.append(picturesCard(s.images, checkRow, field));
 
     const list = el('div', 'ai-list');
     const providers = s.providers || [];
