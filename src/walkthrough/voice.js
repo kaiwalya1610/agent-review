@@ -6,8 +6,8 @@
 const { spawn, execFile } = require('child_process');
 const fs = require('fs'), os = require('os'), path = require('path');
 const { redactText } = require('./agent');
+const { post, redactProse } = require('../openrouter');
 
-const OPENROUTER_SPEECH = 'https://openrouter.ai/api/v1/audio/speech';
 const OPENROUTER_VOICES = 'https://openrouter.ai/api/v1/models?output_modalities=speech';
 
 let proc = null;
@@ -94,20 +94,9 @@ async function openRouterModels() {
 // Known secrets are removed before the text leaves the machine: before stripping, which can
 // join a key to the word beside it, and after, which can uncover one that markdown split up.
 async function openRouterClip(text, opts, signal) {
-  // redactText leaves a value followed by a dot alone, as in code. Here that dot ends a sentence.
-  const plain = stripMarkdown(redactText(text).text).replace(/\.(?=\s|$)/g, ' .');
-  const input = redactText(plain).text.replace(/ \.(?=\s|$)/g, '.');
-  const res = await fetch(OPENROUTER_SPEECH, {
-    method: 'POST',
-    signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]),
-    headers: { authorization: `Bearer ${opts.apiKey}`, 'content-type': 'application/json' },
-    // Every model gives pcm; mp3 is refused by some, Gemini among them. Some models have no voices to name.
-    body: JSON.stringify({ model: opts.model, input, ...(opts.voice ? { voice: opts.voice } : {}), response_format: 'pcm' }),
-  });
-  if (!res.ok) {
-    const why = (await res.json().catch(() => null))?.error?.message; // not every error page is JSON
-    throw new Error(`OpenRouter: ${why ? String(why).slice(0, 200).replace(/\.$/, '') : `HTTP ${res.status}`}`);
-  }
+  const input = redactProse(stripMarkdown(redactText(text).text));
+  // Every model gives pcm; mp3 is refused by some, Gemini among them. Some models have no voices to name.
+  const res = await post('audio/speech', opts.apiKey, { model: opts.model, input, ...(opts.voice ? { voice: opts.voice } : {}), response_format: 'pcm' }, signal, 60000);
   return wav(Buffer.from(await res.arrayBuffer()), res.headers?.get('content-type'));
 }
 
