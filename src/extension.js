@@ -32,7 +32,7 @@ const BRIEF = require('./briefing');
 const { findTestCommand, runTests } = require('./test-run');
 const { describeChange, countLines, validateExampleImport, copyExampleJson } = require('./walkthrough/blocks');
 const { sourceStops, matchesSource } = require('./walkthrough/stops');
-const { askProject, pinFirst, readLines, SKIP_DIRS } = require('./walkthrough/project');
+const { askProject, pinFirst, readLines, sourceTexts, SKIP_DIRS } = require('./walkthrough/project');
 const { PlaybackController } = require('./walkthrough/playback');
 const { discoverCandidates, redactText, redactSelection, buildWalkthroughRequest, buildScopePreview, generateWalkthrough, validateEndpointUrl, attachReason, MAX_EVIDENCE_LINES, MAX_EVIDENCE_BYTES, MAX_PROMPT_BYTES } = require('./walkthrough/agent');
 const { WalkthroughSession } = require('./walkthrough/session');
@@ -2804,15 +2804,18 @@ class Review {
   sendablePreview(draft) {
     return draft.scope === 'project' || draft.format === 'story' ? undefined : draft.preview;
   }
-  // Whole-project scope: the rounds of project.js, with this window's files and the same provider chain.
-  askProjectScope(draft, cfg, ac, view, writer) {
-    const current = () => !ac.signal.aborted && (writer || this.wt.view === view) && this.draftRequest === draft;
-    const sources = [...this.folders].map(([root, f]) => ({
+  // Where this window's files are listed from: git, or the editor's finder outside a repository.
+  projectSources() {
+    return [...this.folders].map(([root, f]) => ({
       root,
       git: f.tracker.isRepo ? args => f.tracker.git(args) : null,
       find: async () => (await vscode.workspace.findFiles(new vscode.RelativePattern(Uri.file(root), '**/*'), `**/{${[...SKIP_DIRS]}}/**`, 20000).then(xs => xs, () => []))
         .map(u => this.rel(root, u.fsPath)).filter(Boolean),
     }));
+  }
+  // Whole-project scope: the rounds of project.js, with this window's files and the same provider chain.
+  askProjectScope(draft, cfg, ac, view, writer) {
+    const current = () => !ac.signal.aborted && (writer || this.wt.view === view) && this.draftRequest === draft;
     const progress = text => {
       if (!current()) return;
       view.explanation = text;
@@ -2821,7 +2824,7 @@ class Review {
       if (writer) this.storyTab?.send({ type: 'status', text });
     };
     const ask = ({ request, round, pin, timeoutMs }) => explain(vscode, this.context, pinFirst(cfg, pin), request, ac.signal, true, { deep: true, round: { ...round, repair: true }, timeoutMs });
-    return askProject({ draft, sources, ask, current, progress, writer });
+    return askProject({ draft, sources: this.projectSources(), ask, current, progress, writer });
   }
   // ---- Stories: the same question, consent and providers as an answer, told in a tab of its own ----
   openStoryTab() {
@@ -3192,24 +3195,7 @@ class Review {
       targets.push({ targetId: curTarget.targetId, kind: 'selection', label: curTarget.label, evidenceIds: [e1.id] });
     } else if (!extra.cid && extra.scope !== 'project') {
       // Discover relevant files locally from workspace roots.
-      const files = [];
-      for (const [root, f] of this.folders) {
-        if (files.length >= 200) break;
-        const found = await vscode.workspace.findFiles(
-          new vscode.RelativePattern(Uri.file(root), '**/*.{js,ts,tsx,jsx,mjs,cjs,py,go,rs,java,kt,rb,c,cpp,h}'),
-          '**/{node_modules,.git,dist,build,out,.next,.venv,venv,target,coverage}/**',
-          200 - files.length,
-        ).then(xs => xs, () => []);
-        for (const u of found) {
-          const rel = this.rel(root, u.fsPath);
-          if (!rel || !isWithinRoot(root, u.fsPath) || /(^|\/)\.env|\.(pem|key|p12)$/i.test(rel)) continue;
-          try {
-            const bytes = await fs.readFile(u.fsPath);
-            if (bytes.length > 200_000) continue;
-            files.push({ root, rootAlias: path.basename(root), rel, text: bytes.toString('utf8') });
-          } catch { /* skip unreadable */ }
-        }
-      }
+      const files = await sourceTexts(this.projectSources());
       let cands = discoverCandidates(q, files);
       if (!cands.length && previous) cands = discoverCandidates(`${q} ${previous.question}`, files);
       const picked = cands.slice(0, 5);

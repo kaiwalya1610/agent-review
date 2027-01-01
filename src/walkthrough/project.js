@@ -12,7 +12,7 @@ const { readAnswer, readRequest, readAnswerOrRequest } = require('../explain/ans
 
 const MAP_BYTES = 40_000; // with LIMITS.bytes and JSON escapes this stays under the 120 KB one CLI accepts
 const FOOTER_BYTES = 6_000;
-const LIMITS = { fileBytes: 200_000, longLine: 2_000, listed: 20_000, files: 10, lines: 1_200, bytes: 64_000, perFile: 400 };
+const LIMITS = { fileBytes: 200_000, longLine: 2_000, listed: 20_000, searched: 5_000, files: 10, lines: 1_200, bytes: 64_000, perFile: 400 };
 
 const CODE = new Set('js jsx ts tsx mjs cjs py go rs java kt kts rb c cc cpp h hpp cs swift php scala sh bash zsh lua dart ex exs sql vue svelte css scss html'.split(' '));
 const TEXT = new Set('json jsonc yaml yml toml ini cfg conf xml gradle properties md mdx txt rst'.split(' '));
@@ -22,6 +22,8 @@ const VENDORED = ['node_modules', 'vendor', 'third_party', 'bower_components', '
 // Build output is skipped where nothing says it is source. In a repository a tracked folder of that name is the project's own code.
 const SKIP_DIRS = new Set([...VENDORED, 'dist', 'build', 'out', 'target', 'coverage', '.next', '.cache', '.turbo']);
 const VENDORED_DIRS = new Set(VENDORED);
+// Copies of the project that coding agents check out inside it, such as .claude/worktrees. The same code again, often out of date.
+const WORKTREES = /(^|\/)(\.worktrees|\.[^/]+\/worktrees)\//;
 const GENERATED = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|go\.sum|bun\.lockb?)$|\.lock$|\.min\.(js|css)$|\.(map|snap)$|\.bundle\.js$/;
 
 const extOf = rel => { const base = rel.slice(rel.lastIndexOf('/') + 1); return base.includes('.') ? base.slice(base.lastIndexOf('.') + 1).toLowerCase() : ''; };
@@ -29,7 +31,7 @@ const keyOf = f => `${f.root}\0${f.rel}`;
 const bytesOf = s => Buffer.byteLength(s);
 
 function wanted({ rel, tracked }) {
-  if (!isSafeRel(rel) || SECRET_FILE.test(rel) || GENERATED.test(rel)) return false;
+  if (!isSafeRel(rel) || SECRET_FILE.test(rel) || GENERATED.test(rel) || WORKTREES.test(rel)) return false;
   const parts = rel.split('/'), skip = tracked ? VENDORED_DIRS : SKIP_DIRS;
   if (parts.slice(0, -1).some(d => skip.has(d))) return false;
   const ext = extOf(rel);
@@ -82,6 +84,20 @@ async function listFiles(sources) {
     }
   }
   return files.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+// The source files the local search looks through, with their text. Hidden folders belong to tools (.claude, .cursor and the like), not to the project's code.
+const SOURCE = new Set('js ts tsx jsx mjs cjs py go rs java kt rb c cpp h'.split(' '));
+async function sourceTexts(sources) {
+  const found = [];
+  for (const src of sources) {
+    const rels = (await relPaths(src)).filter(f => SOURCE.has(extOf(f.rel)) && !/(^|\/)\.[^/]+\//.test(f.rel) && wanted(f)).map(f => f.rel).slice(0, LIMITS.searched);
+    for (let n = 0; n < rels.length; n += 64) {
+      const batch = await Promise.all(rels.slice(n, n + 64).map(async rel => ({ rel, lines: await readLines(src.root, rel) })));
+      for (const { rel, lines } of batch) if (lines) found.push({ root: src.root, rootAlias: path.basename(src.root), rel, text: lines.join('\n') });
+    }
+  }
+  return found;
 }
 
 const FILLER = new Set('how what where when why does the this that and for with from are is it in to of me my work works explain walk through show tell about code file files'.split(' '));
@@ -284,4 +300,4 @@ async function askProject({ draft, sources, ask, current, progress, writer = WAL
   return answer.status === 'ready' ? { ...answer, reads: filesRead(ledger, draft.request.evidence) } : answer;
 }
 
-module.exports = { MAP_BYTES, LIMITS, SKIP_DIRS, listFiles, readLines, projectMap, readPicks, newUsed, filesRead, pinFirst, askProject };
+module.exports = { MAP_BYTES, LIMITS, SKIP_DIRS, listFiles, sourceTexts, readLines, projectMap, readPicks, newUsed, filesRead, pinFirst, askProject };

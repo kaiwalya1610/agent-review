@@ -82,6 +82,12 @@ test('T6.01: discovery ranks real definitions/calls over imports and tests', () 
   assert.ok(!cands.some(c => c.kind === 'import'));
 });
 
+test('a rare word in the question outweighs one found in every file', () => {
+  const model = n => ({ rel: `src/${n}.js`, text: 'function loadModel() {}\nfunction runModel() {}\n' });
+  const files = [model('a'), model('b'), model('models'), { rel: 'src/propensity.js', text: 'function score() { return model(); }\n' }];
+  assert.equal(discoverCandidates('tell the story of the propensity model', files)[0].rel, 'src/propensity.js');
+});
+
 test('T6.02 & T6.03: Attach reason quotes requirement, redacts secrets, and builds safe preview', () => {
   const { ledger } = makeThresholdFixture();
   ledger.issue({ id: 'eSec', kind: 'source', rel: 'src/cfg.js', side: 'new', startLine: 1, endLine: 1, text: 'const k = "sk-1234567890abcdefghijklmnop";' });

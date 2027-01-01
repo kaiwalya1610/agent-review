@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { findFilesCached, isDenied, toRel } from './paths';
+import { findFilesCached, inWorktree, isDenied, toRel } from './paths';
 
 export interface SymbolHit {
   name: string;
@@ -201,7 +201,7 @@ export async function findSymbol(query: string, inUri?: vscode.Uri): Promise<Sym
   for (const s of infos) {
     if (s.location.uri.scheme !== 'file' || !vscode.workspace.getWorkspaceFolder(s.location.uri)) continue;
     const rel = toRel(s.location.uri);
-    if (isDenied(rel) || /(^|\/)(node_modules|\.venv|venv|site-packages|dist|build)\//.test(rel)) continue;
+    if (isDenied(rel) || inWorktree(rel) || /(^|\/)(node_modules|\.venv|venv|site-packages|dist|build)\//.test(rel)) continue;
     fromLsp.push({
       name: s.name,
       kind: vscode.SymbolKind[s.kind],

@@ -1,7 +1,7 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { HighlightRange, HighlightStyle, Highlighter, Nav, spotlightLayout } from './highlights';
-import { assertInWorkspace, findFilesCached, isDenied, resolvePath, ResolvedPath, suggestSimilar, toRel, UserError } from './paths';
+import { assertInWorkspace, findFilesCached, inWorktree, isDenied, resolvePath, ResolvedPath, suggestSimilar, toRel, UserError } from './paths';
 import { documentSymbols, enclosingDefinition, estimateBlockEnd, findSymbol } from './symbols';
 import { startDataFlowTour } from './dataflowTour';
 import { startDiffTour } from './diffTour';
@@ -416,7 +416,7 @@ export class Actions {
       for (const l of locs) {
         if (l.uri.scheme !== 'file' || !vscode.workspace.getWorkspaceFolder(l.uri)) continue;
         const rel = toRel(l.uri);
-        if (isDenied(rel)) continue;
+        if (isDenied(rel) || inWorktree(rel)) continue;
         const doc = await vscode.workspace.openTextDocument(l.uri);
         refs.push({ path: rel, line: l.range.start.line + 1, text: doc.lineAt(l.range.start.line).text.trim().slice(0, 200) });
         if (refs.length >= limit) break;
@@ -438,7 +438,7 @@ export class Actions {
           ? { uri: d.targetUri, start: d.targetRange.start.line + 1, end: d.targetRange.end.line + 1 }
           : { uri: d.uri, start: d.range.start.line + 1, end: d.range.end.line + 1 },
       );
-      const inWs = defs.filter((d) => d.uri.scheme === 'file' && vscode.workspace.getWorkspaceFolder(d.uri) && !isDenied(toRel(d.uri)));
+      const inWs = defs.filter((d) => d.uri.scheme === 'file' && vscode.workspace.getWorkspaceFolder(d.uri) && !isDenied(toRel(d.uri)) && !inWorktree(toRel(d.uri)));
       if (inWs.length === 0) {
         return { found: false, note: defs.length ? 'Definition is outside the workspace (library code).' : 'No definition found by the language server.' };
       }

@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { Actions, bool, int, Params, str } from './actions';
 import { classifyBlock, classifyLine, nameVariants, occurrenceRegex, relevance, Stage, STAGE_LABEL, stageRank } from './dataflow';
-import { findFilesCached, isDenied, toRel, UserError } from './paths';
+import { findFilesCached, inWorktree, isDenied, toRel, UserError } from './paths';
 import { enclosingSymbol } from './stackTour';
 import { TourStep } from './tour';
 
@@ -63,7 +63,7 @@ export async function startDataFlowTour(a: Actions, p: Params) {
       for (const l of locs.slice(0, 400)) {
         if (l.uri.scheme !== 'file' || !vscode.workspace.getWorkspaceFolder(l.uri)) continue;
         const rel = toRel(l.uri);
-        if (isDenied(rel)) continue;
+        if (isDenied(rel) || inWorktree(rel)) continue;
         const d = await vscode.workspace.openTextDocument(l.uri);
         add(rel, l.range.start.line + 1, d.lineAt(l.range.start.line).text, 3);
       }

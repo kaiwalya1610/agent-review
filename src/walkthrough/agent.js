@@ -132,10 +132,14 @@ function discoverCandidates(query, files = []) {
   if (!terms.length) return [];
   const qLower = q.toLowerCase();
   const candidates = [];
+  // A word few files use says more about the question than one found everywhere: 1 for the rarest, less for the rest.
+  const all = files.filter(f => f && isSafeRel(f.rel) && !SECRET_FILE.test(f.rel)), seenIn = all.map(f => `${f.rel}\n${f.text ?? ''}`.toLowerCase());
+  const weight = new Map(terms.map(t => [t, seenIn.filter(s => s.includes(t)).length]).filter(([, n]) => n).map(([t, n]) => [t, Math.log(1 + all.length / n)]));
+  const most = Math.max(...weight.values());
+  const rarest = text => Math.max(0, ...terms.filter(t => text.includes(t)).map(t => weight.get(t) / most));
 
-  for (const f of files) {
-    if (!f || !isSafeRel(f.rel) || SECRET_FILE.test(f.rel)) continue;
-    const rel = normRel(f.rel);
+  for (const f of all) {
+    const rel = normRel(f.rel), named = Math.round(60 * rarest(rel.toLowerCase()));
     const text = String(f.text ?? '');
     const isTest = /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\./i.test(rel);
     const lines = text.split(/\r?\n/);
@@ -157,7 +161,7 @@ function discoverCandidates(query, files = []) {
       let kind = 'mention';
       if (isImport) continue; // never elevate misleading imports over definitions/calls
       if (defMatch && terms.some(t => exactSym.toLowerCase().includes(t))) {
-        score += 100;
+        score += 60 + Math.round(40 * rarest(exactSym.toLowerCase()));
         kind = 'definition';
       } else if (defMatch) {
         score += 60;
@@ -174,7 +178,7 @@ function discoverCandidates(query, files = []) {
       }
       if (lower.includes(qLower)) score += 40;
       if (isTest) score -= 50;
-      if (rel.toLowerCase().includes(terms[0])) score += 10;
+      if (score > 0) score += named;
 
       if (score > 0) {
         candidates.push({

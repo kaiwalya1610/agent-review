@@ -954,6 +954,24 @@ test('closing the tab keeps the story, and it opens again where the reader was',
   assert.equal(sentWith(writer(false)).length, 1);
 });
 
+test('a story uses and opens the real source, never the copy in an agent worktree', async t => {
+  const p = await project(FILES, { git: true }), { r } = p, { openTextDocument } = vs.workspace;
+  t.after(() => Object.assign(vs.workspace, { openTextDocument }));
+  const git = (...a) => execFileSync('git', ['-c', 'user.email=a@b.c', '-c', 'user.name=t', '-C', p.root, ...a], { stdio: 'pipe' });
+  git('add', '.'); git('commit', '-q', '-m', 'init'); git('worktree', 'add', '-q', '--detach', '.claude/worktrees/agent-1');
+  assert.ok(fs.existsSync(path.join(p.root, '.claude/worktrees/agent-1/a.js')));
+  h.reply = storyReply;
+  await r.handleWalkthrough({ action: 'explore', question: 'how does attempt work?', format: 'story' });
+  const { evidence } = r.draftRequest.request, tab = h.panels[0];
+  assert.ok(evidence.length);
+  assert.deepEqual(evidence.filter(e => e.rel?.startsWith('.') || e.label?.includes('worktrees')), []);
+  vs.workspace.openTextDocument = async u => p.doc(path.relative(p.root, u.fsPath));
+  tab.say({ type: 'ready' });
+  tab.say({ type: 'open', ref: evidence[0].id, startLine: 1, endLine: 1 });
+  await until(() => h.shown.length);
+  assert.ok(['a.js', 'b.js'].map(f => path.join(p.root, f)).includes(h.shown[0].u.uri.fsPath), h.shown[0].u.uri.fsPath);
+});
+
 test('the page can open only code that is evidence, and set only known speeds', async t => {
   const p = await told(), { r, tab } = p, { getConfiguration, openTextDocument } = vs.workspace, updates = [];
   t.after(() => Object.assign(vs.workspace, { getConfiguration, openTextDocument }));

@@ -6,7 +6,10 @@ import * as vscode from 'vscode';
 export class UserError extends Error {}
 
 export const EXCLUDE_GLOB =
-  '**/{node_modules,.git,dist,build,out,.next,.nuxt,.venv,venv,env,__pycache__,.mypy_cache,.pytest_cache,.ruff_cache,target,coverage,.turbo,.cache,.idea,.gradle,Pods}/**';
+  '**/{node_modules,.git,dist,build,out,.next,.nuxt,.venv,venv,env,__pycache__,.mypy_cache,.pytest_cache,.ruff_cache,target,coverage,.turbo,.cache,.idea,.gradle,Pods,.worktrees,.*/worktrees}/**';
+
+/** Copies of the project that coding agents check out inside it, such as .claude/worktrees. */
+export const inWorktree = (rel: string): boolean => /(^|\/)(\.worktrees|\.[^/]+\/worktrees)\//.test(rel);
 
 const DENIED: RegExp[] = [
   /(^|\/)\.(ssh|aws|gnupg|azure|kube|docker)(\/|$)/i,

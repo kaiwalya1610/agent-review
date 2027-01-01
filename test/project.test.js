@@ -6,7 +6,7 @@ const { execFile, execFileSync } = require('child_process');
 const { explain, changeRequest } = require('../src/explain/automatic');
 const { createLedger } = require('../src/walkthrough/evidence');
 const { buildWalkthroughRequest } = require('../src/walkthrough/agent');
-const { listFiles, projectMap, readPicks, newUsed, MAP_BYTES, LIMITS: P } = require('../src/walkthrough/project');
+const { listFiles, sourceTexts, projectMap, readPicks, newUsed, MAP_BYTES, LIMITS: P } = require('../src/walkthrough/project');
 
 const tmp = () => fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'art-proj-')));
 const put = (root, rel, text) => { fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true }); fs.writeFileSync(path.join(root, rel), text); };
@@ -56,6 +56,22 @@ test('files are listed from git, with committed and untracked code, and none of 
   assert.deepEqual(app.names, ['main']);
   assert.deepEqual(files.find(f => f.id === 'src/load.js').names, ['load', 'Loader']);
   assert.deepEqual(files.find(f => f.id === 'README.md').names, ['Demo', 'Usage']);
+});
+
+test('copies of the project that agents check out inside it are never searched or listed', async () => {
+  const { root, git } = fixture(), copy = '.claude/worktrees/agent-1';
+  execFileSync('git', ['-C', root, 'worktree', 'add', '-q', '--detach', copy], { stdio: 'pipe' });
+  put(root, '.tool/tmp/load.js', 'function load() {}\n'); // a tool's leftovers, in a hidden folder
+  assert.ok(fs.existsSync(path.join(root, copy, 'src/load.js')));
+  const rels = async src => (await sourceTexts([{ root, ...src }])).map(f => f.rel).sort();
+  assert.deepEqual(await rels({ git }), ['scripts/build/run.js', 'src/app.js', 'src/fresh.js', 'src/load.js']);
+  // The editor's finder knows nothing of git, so it does return the copy.
+  const find = async () => ['src/load.js', `${copy}/src/load.js`, '.worktrees/b/src/load.js', '.tool/tmp/load.js'];
+  assert.deepEqual(await rels({ find }), ['src/load.js']);
+  assert.ok(!ids(await listFiles([{ root, git }])).some(id => id.includes('worktrees')));
+  assert.ok(!ids(await listFiles([{ root, find }])).some(id => id.includes('worktrees')));
+  // A worktree opened as the workspace is the project itself.
+  assert.ok((await sourceTexts([{ root: path.join(root, copy), git: gitIn(path.join(root, copy)) }])).some(f => f.rel === 'src/load.js'));
 });
 
 test('outside git the supplied finder is used, and unsafe or secret names it returns are dropped', async () => {
@@ -501,9 +517,9 @@ test('a file in the answer list opens at its range from an index, and anything e
 test('the page may only ask for the project scope by name; any other value keeps the old behaviour', async () => {
   const p = await host();
   for (const scope of ['files', 'Project', true, {}, ['project'], undefined]) {
-    h.packets = [];
+    h.packets = []; h.replies = [ANSWER([])];
     await p.r.handleWalkthrough({ action: 'explore', question: 'how does load work?', scope });
-    assert.equal(h.packets.length, 0, `scope ${JSON.stringify(scope)} sent nothing: no code was picked`);
+    assert.deepEqual(h.packets.map(k => k.map), [undefined], `scope ${JSON.stringify(scope)} sent no file list`);
     assert.equal(p.r.draftRequest.scope, undefined);
   }
   h.replies = [{ read: [{ file: 'src/load.js' }] }, ANSWER([])];
@@ -638,7 +654,7 @@ test('leaving while a stop is being opened does not put it back in the editor', 
 });
 
 test('leaving while the files are searched does not pull the reader back', async () => {
-  const p = await host();
+  const p = await host({ git: false }); // so the search waits for the editor's finder
   let found;
   vs.workspace.findFiles = () => new Promise(r => { found = r; });
   const asked = p.r.handleWalkthrough({ action: 'explore', question: 'how does load work?' });
