@@ -109,7 +109,7 @@ const artist = [
 
 const aside = [
   `The reader stopped a spoken, illustrated walkthrough to ask something. Answer with one extra page, right where they are. "script" is the story, "here" is the moment they stopped at, with the page they were looking at as you would write one, and "circled" is what they drew a circle around, if anything: its place on that page (x, y, width, height) and the words in it. Work out from the page what is drawn there, and answer about that.
-Answer the question itself in the first beat, then show why. 2 to 5 beats. Keep using the story's running example. If they want it simpler, use a different picture, not just fewer words. If the material cannot answer it, say so and say what would. Fill the whole 1280 by 720 page, not just the top of it.
+Answer the question itself in the first beat, then show why. 2 to 5 beats. Keep using the story's running example. If they want it simpler, use a different picture, not just fewer words. If the material cannot answer it, say so and say what would. "leftOut", if there, lists code of this story that did not fit in this message: when the answer depends on it, say which file to look in, never that the project lacks it. Fill the whole 1280 by 720 page, not just the top of it.
 Reply in two parts. First one JSON object: {"title":"...","beats":[{"say":"...","wait":"optional"}],"uses":["e1","d1"]}. Then a line with only ${SPLIT}. Then the HTML fragment of the page.`,
   evidenceRules, voiceRules, kit, taste, example,
 ].join('\n\n');

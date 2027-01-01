@@ -4,14 +4,20 @@
 const { artist, aside, readFirstPage, readPage, readAside } = require('./prompts');
 const { pageData, profileFor, cleanResults } = require('./data');
 const { redactText } = require('../walkthrough/agent');
+const { MAX_ARG_PROMPT_BYTES } = require('../explain/cli');
 
-// How many pages past the reader's are drawn and spoken. A page can take over a minute to draw; a clip takes seconds.
-const PAGES_AHEAD = 3, SPEECH_AHEAD = 2;
+// How many pages past the reader's are drawn and spoken. A page can take over three minutes to draw and well under one to
+// hear; a clip takes seconds.
+const PAGES_AHEAD = 5, SPEECH_AHEAD = 2;
 const CLIPS_AT_ONCE = 3;
 const PAGE_DATA_BYTES = 14_000;
+const ASK_BYTES = MAX_ARG_PROMPT_BYTES - 1000; // a question carries the whole story and the page; the code gets what is left
+const ASKED_PAGE_CHARS = 40_000;
 const MOST_PINS = 200; // a page reports what it shows, and a page is written by a model
 const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
 const lastLine = e => e.startLine + e.text.split('\n').length - 1;
+const bytes = v => Buffer.byteLength(typeof v === 'string' ? v : JSON.stringify(v));
+const placeOf = e => `${e.rel}, lines ${e.startLine}-${lastLine(e)}${e.side === 'old' ? ', before the change' : ''}`;
 const numbered = e => ({ id: e.id, file: e.rel, ...(e.side === 'old' ? { side: 'before the change' } : {}), code: e.text.split('\n').map((l, i) => `${e.startLine + i}| ${l}`).join('\n') });
 
 // ask({ question?, instructions, validate, data, signal, timeoutMs }) makes one AI call: { status, payload, message }.
@@ -29,6 +35,19 @@ function createStory({ question, ask, send, log, changed = () => {} }) {
       ...(datasets.length ? { results: profileFor({ datasets, comparisons: results.comparisons.filter(c => ids.includes(c.a) || ids.includes(c.b)) }, PAGE_DATA_BYTES) } : {}),
     };
   };
+  // What a question may see: all results, and as much code as fits beside the rest, that of the page it was asked on first.
+  function materialForAsk(sc, instructions, rest) {
+    const own = sc.uses || [], datasetIds = (results?.datasets || []).map(d => d.id);
+    let room = ASK_BYTES - bytes(instructions) - bytes({ ...rest, ...materialFor(datasetIds), leftOut: evidence.map(placeOf) });
+    const fits = [...evidence].sort((a, b) => own.includes(b.id) - own.includes(a.id)).filter(e => {
+      const size = bytes(numbered(e)) + 1;
+      if (size > room) return false;
+      room -= size;
+      return true;
+    });
+    const leftOut = evidence.filter(e => !fits.includes(e)).map(placeOf);
+    return { ...materialFor([...fits.map(e => e.id), ...datasetIds]), ...(leftOut.length ? { leftOut } : {}) };
+  }
   const words = beats => beats.map(({ say, wait }) => ({ say, wait }));
   const outline = () => ({ title: script.title, look: script.look, ...(written ? {} : { note: 'The later pages are still being written.' }), pages: scenes.slice(1).map((s, i) => ({ page: i + 1, title: s.title, beats: words(s.beats), draw: s.draw })) });
 
@@ -200,12 +219,16 @@ function createStory({ question, ask, send, log, changed = () => {} }) {
       asking?.abort();
       const mine = asking = new AbortController(), at = scenes.findIndex(s => s.id === scene), sc = scenes[at];
       if (!sc) return;
+      const data = { script: outline(), here: { page: at, title: sc.title, beat, saying: sc.beats[beat]?.say, html: sc.html?.slice(0, ASKED_PAGE_CHARS) }, ...(circled ? { circled } : {}) };
       const res = await ask({
         question: q, instructions: aside, validate: readAside, signal: AbortSignal.any([stop.signal, mine.signal]), timeoutMs: 240_000,
-        data: { script: outline(), here: { page: at, title: sc.title, beat, saying: sc.beats[beat]?.say, html: sc.html }, ...(circled ? { circled } : {}), ...materialFor([...evidence, ...(results?.datasets || [])].map(x => x.id)) },
+        data: { ...data, ...materialForAsk(sc, aside, { question: q, ...data }) },
       });
       if (!live() || mine.signal.aborted) return;
-      if (res.status !== 'ready') return send({ type: 'noAside', text: res.message });
+      if (res.status !== 'ready') {
+        log(`Story question on "${sc.title}": ${res.message}`);
+        return send({ type: 'noAside', text: res.message, question: q });
+      }
       const extra = { id: `q${scenes.length}`, draw: '', ...res.payload, back: { scene, beat } };
       scenes.splice(scenes.indexOf(sc) + 1, 0, extra);
       send({ type: 'aside', scene: publicScene(extra) });

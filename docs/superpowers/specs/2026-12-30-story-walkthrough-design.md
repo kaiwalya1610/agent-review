@@ -49,7 +49,7 @@ changed a lot. There the subject is the two result files, and the diff is one cl
    arrives: once the first page's plan is complete, its drawing starts, while the later pages are still being written.
    Only Claude Code streams its reply, so with other providers page 1 starts after the whole script.
 3. **Artist.** Gets the script, one page's brief and that page's evidence. Returns an HTML fragment.
-4. **Window.** Three pages ahead of the reader are drawn and two are voiced. A page can take over a minute to draw and a
+4. **Window.** Five pages ahead of the reader are drawn and two are voiced. A page can take over a minute to draw and a
    clip takes seconds, so the two windows differ. The next page is already mounted, hidden, so Next is a swap.
 5. **Asking.** A question adds a page right where the reader stopped. After it, the story picks up where it was.
 

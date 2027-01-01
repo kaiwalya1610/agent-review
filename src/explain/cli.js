@@ -160,4 +160,4 @@ async function runCli(cli, packet, signal, { deep = false, model = '', timeoutMs
   }
 }
 
-module.exports = { CLIS, findCli, findAllClis, runCli, binDirs, isExecutable };
+module.exports = { CLIS, MAX_ARG_PROMPT_BYTES, findCli, findAllClis, runCli, binDirs, isExecutable };

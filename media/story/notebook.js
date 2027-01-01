@@ -11,6 +11,7 @@
   let kit = null, story = null, scenes = [], at = { s: 0, b: 0 }, begun = false, playing = false, over = false, beatDone = false;
   let voice = { on: true, rate: 1, rates: [1], label: '' }, track = null, waitingFor = null, held = null;
   let answer = null, early = false; // the answer page still to be opened; whether the reader did what a beat asks for before it was said
+  let unanswered = false; // a question failed, and the reader has not closed the message yet
   let pinned = false; // the lines on the page are pinned in the file
   const undrawn = new Set(); // pages the reader chose to hear without their drawing
   const clips = new Map(), frames = new Map(), marks = new Map();
@@ -211,7 +212,7 @@
     over = early = beatDone = false;
     at = { s, b: Math.max(0, Math.min(b, scenes[s].beats.length - 1)) };
     if (answer && (scene().id === answer.id) !== !!answer.opened) answer = null; // left again, or come to by reading on
-    if (!pending && (!answer || answer.opened)) $('reply').replaceChildren();
+    if (!pending && !unanswered && (!answer || answer.opened)) $('reply').replaceChildren();
     stopTrack();
     if (turned) { showPin(''); setCircled(''); }
     $('turn').replaceChildren();
@@ -487,6 +488,7 @@
     const question = text.trim();
     if (!question || !story || pending) return;
     pause();
+    unanswered = false;
     pending = { scene: scene().id, beat: at.b, end: over };
     post({ type: 'ask', question, circled, scene: scene().id, beat: at.b });
     $('question').value = ''; scribble(false); setCircled('');
@@ -584,7 +586,15 @@
       b.onclick = open;
       $('reply').replaceChildren(b);
     },
-    noAside(m) { pending = null; $('sendAsk').disabled = false; $('reply').replaceChildren(); $('turn').replaceChildren(el('span', 'hint', m.text)); },
+    // Stays while the reader goes on, who may be looking elsewhere when it comes.
+    noAside(m) {
+      pending = null; unanswered = true;
+      $('sendAsk').disabled = false;
+      $('question').value ||= m.question;
+      const close = el('button', '', 'Close');
+      close.onclick = () => { unanswered = false; $('reply').replaceChildren(); };
+      $('reply').replaceChildren(el('span', 'try', `No answer to “${m.question.slice(0, 90)}”. ${m.text}`), close);
+    },
     failed(m) {
       if (story) return;
       $('giveUp').hidden = true; $('wait').hidden = false; $('cover').hidden = true; $('waitTitle').textContent = 'No story this time'; $('waitText').textContent = m.text; $('wait').querySelector('svg').style.display = 'none'; $('retry').hidden = !!m.final;

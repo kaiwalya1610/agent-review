@@ -4,6 +4,7 @@ const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('fs'), os = require('os'), path = require('path'), vm = require('vm');
 const { LIMITS, SPLIT, readScript, readFirstPage, readScriptOrRequest, readPage, readAside, artist, aside } = require('../src/story/prompts');
 const { createStory, PAGES_AHEAD } = require('../src/story/session');
+const { MAX_ARG_PROMPT_BYTES } = require('../src/explain/cli');
 const data = require('../src/story/data');
 const { readResults, profileFor } = data;
 const { pageHtml, openPanel } = require('../src/story/panel');
@@ -112,7 +113,7 @@ test('page 1 is drawn while the script is still being written, once when the pag
   finish(ready(script()));
   await begun;
   t.story.show();
-  assert.deepEqual(t.pages().map(c => c.page), [1, 2, 3]);
+  assert.deepEqual(t.pages().map(c => c.page), [1, 2, 3, 4, 5]);
 });
 
 test('when the final first page differs, the early drawing never reaches the page', async () => {
@@ -133,20 +134,20 @@ test('when the final first page differs, the early drawing never reaches the pag
 
 test('no page is sent before show, and pages are asked for only so far ahead of the reader', async () => {
   const t = teller();
-  await t.begin();
+  await t.begin({ pages: [1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => page(n)) });
   t.story.setVoice({ on: false });
   await t.drawAll();
   assert.equal(t.of('page').length, 0);
   assert.equal(t.of('story').length, 0);
-  assert.deepEqual(t.pages().map(c => c.page), [1, 2, 3]);
-  assert.equal(PAGES_AHEAD, 3);
+  assert.deepEqual(t.pages().map(c => c.page), [1, 2, 3, 4, 5]);
+  assert.equal(PAGES_AHEAD, 5);
   t.story.show();
-  assert.deepEqual(t.of('page').map(m => m.scene), ['p1', 'p2', 'p3']);
-  assert.equal(t.pages().length, 3);
+  assert.deepEqual(t.of('page').map(m => m.scene), ['p1', 'p2', 'p3', 'p4', 'p5']);
+  assert.equal(t.pages().length, 5);
   t.story.at('p1', 0);
-  assert.deepEqual(t.pages().map(c => c.page), [1, 2, 3, 4]);
-  t.story.at('p3', 1);
   assert.deepEqual(t.pages().map(c => c.page), [1, 2, 3, 4, 5, 6]);
+  t.story.at('p3', 1);
+  assert.deepEqual(t.pages().map(c => c.page), [1, 2, 3, 4, 5, 6, 7, 8]);
 });
 
 test('clips are made nearest first, three at once, only two pages ahead, and a failed one is sent as silence', async () => {
@@ -245,7 +246,26 @@ test('a failed answer says why', async () => {
   t.story.ask({ question: 'q?', scene: 'p1', beat: 0 });
   t.calls.at(-1).answer(failed);
   await flush();
-  assert.deepEqual(t.of('noAside'), [{ type: 'noAside', text: 'model is down' }]);
+  assert.deepEqual(t.of('noAside'), [{ type: 'noAside', text: 'model is down', question: 'q?' }]);
+});
+
+test('a question about a big story still fits what every provider takes: this page\'s code first, and what is left out is named', async () => {
+  const big = (id, n) => ({ id, rel: `${id}.py`, startLine: 11, text: Array(n).fill('x = "é" + y  # a line of code').join('\n') });
+  const t = teller({ material: { evidence: [big('e1', 900), big('e2', 900), big('e3', 900), big('e4', 20)], results: null } });
+  await t.begin({ pages: [page(1, { uses: ['e3'] }), page(2)] });
+  t.story.show();
+  t.pages()[0].answer(ready(`<p>${'"drawn"'.repeat(5000)}</p>`));
+  await flush();
+  const size = c => Buffer.byteLength(`${c.instructions}\n\nINPUT_JSON:\n${JSON.stringify({ question: c.question, ...c.data, evidence: [] })}`);
+  t.story.ask({ question: 'é'.repeat(600), circled: { words: 'é'.repeat(600), place: [1, 2, 3, 4] }, scene: 'p1', beat: 0 });
+  const asked = t.calls.at(-1);
+  assert.ok(size(asked) <= MAX_ARG_PROMPT_BYTES, `${size(asked)} bytes`);
+  assert.deepEqual(asked.data.code.map(c => c.id), ['e3', 'e4']);
+  assert.deepEqual(asked.data.leftOut, ['e1.py, lines 11-910', 'e2.py, lines 11-910']);
+  t.story.ask({ question: 'on the cover?', scene: 'cover', beat: 0 }); // it has no code and no drawing of its own
+  assert.ok(size(t.calls.at(-1)) <= MAX_ARG_PROMPT_BYTES);
+  assert.equal(t.calls.at(-1).data.code.length, 4); // without a drawing there is room for all of it
+  assert.equal('leftOut' in t.calls.at(-1).data, false);
 });
 
 test('showing again resends the pages and clips made so far and the place reached', async () => {
@@ -260,7 +280,7 @@ test('showing again resends the pages and clips made so far and the place reache
   t.sent.length = 0;
   t.story.show();
   assert.deepEqual(t.sent[0].at, { scene: 'p1', beat: 1 });
-  assert.deepEqual(t.of('page').map(m => m.scene), ['p1', 'p2', 'p3']);
+  assert.deepEqual(t.of('page').map(m => m.scene), ['p1', 'p2', 'p3', 'p4', 'p5']);
   assert.deepEqual(clipKeys(t), ['cover:0']);
 });
 
@@ -1202,4 +1222,26 @@ test('1.10g & 1.10h & 1.4 notebook UI: unplayable clips fall back to quietTrack,
   assert.equal(nb.$('failed').hidden, true);
   assert.equal(nb.$('wait').hidden, false);
   assert.equal(nb.$('waitText').textContent, 'Drawing this page');
+});
+
+test('a question that got no answer says so until the next one, and is back in the box', () => {
+  const nb = runNotebook(), submit = () => nb.$('ask').onsubmit({ preventDefault() {} });
+  const reply = () => nb.$('reply').children.map(c => c.textContent).join(' ');
+  nb.loadStory([{ id: 'cover', title: 'Cover', beats: [{ say: 'open' }] }, { id: 'p1', title: 'One', beats: [{ say: 'one' }, { say: 'two' }] }]);
+  nb.mountReady('p1');
+  nb.$('start').onclick();
+  nb.$('question').value = 'why two?';
+  submit();
+  assert.match(reply(), /Drawing an answer/);
+  nb.host({ type: 'noAside', text: 'model is down', question: 'why two?' });
+  nb.$('play').onclick(); // reading on used to wipe it
+  nb.$('next').onclick();
+  nb.$('next').onclick();
+  assert.match(reply(), /why two\?.*model is down/);
+  assert.equal(nb.$('question').value, 'why two?');
+  submit();
+  assert.match(reply(), /Drawing an answer/);
+  nb.host({ type: 'noAside', text: 'model is down', question: 'why two?' });
+  nb.$('reply').children.at(-1).onclick(); // Close
+  assert.equal(reply(), '');
 });

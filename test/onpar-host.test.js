@@ -838,7 +838,7 @@ test('voice speed: a change re-reads the stop being read, and leaves a finished 
 const { artist, writer } = require('../src/story/prompts');
 const STORY = {
   title: 'Why five tries', opening: ['A request fails.'], ideas: ['What about zero?'],
-  pages: [1, 2, 3, 4, 5, 6].map(n => ({ title: `Page ${n}`, beats: [{ say: `beat ${n}` }], draw: 'x', uses: [] })),
+  pages: [1, 2, 3, 4, 5, 6, 7, 8].map(n => ({ title: `Page ${n}`, beats: [{ say: `beat ${n}` }], draw: 'x', uses: [] })),
 };
 const storyReply = packet => packet.instructions === writer(false) ? STORY : packet.instructions === artist ? `<p>page ${packet.page}</p>` : ANSWER;
 const sentWith = instructions => h.packets.map(x => JSON.parse(x)).filter(x => x.instructions === instructions);
@@ -854,7 +854,7 @@ async function told() {
   await askStory(p);
   const tab = h.panels[0];
   tab.say({ type: 'ready' });
-  await until(() => got(tab, 'page').length === 3);
+  await until(() => got(tab, 'page').length === 5);
   return { ...p, tab };
 }
 
@@ -887,13 +887,13 @@ test('a story needs the same consent as an answer: with no provider it is an off
 test('a page drawn after the provider is switched off is not sent to it', async () => {
   const { r, tab, global } = await told();
   tab.say({ type: 'at', scene: 'p1', beat: 0 });
-  await until(() => got(tab, 'page').length === 4);
+  await until(() => got(tab, 'page').length === 6);
   global.set('agentReview.aiProviders', { ...PROVIDERS, providers: { editor: { enabled: false } } });
   const sent = sentWith(artist).length;
   tab.say({ type: 'at', scene: 'p2', beat: 0 });
-  await until(() => got(tab, 'page').length === 5);
+  await until(() => got(tab, 'page').length === 7);
   assert.equal(sentWith(artist).length, sent);
-  assert.match(got(tab, 'page').at(-1).html, /beat 5/); // the plain page, made here
+  assert.match(got(tab, 'page').at(-1).html, /beat 7/); // the plain page, made here
   assert.ok(r.story);
 });
 
@@ -950,7 +950,7 @@ test('closing the tab keeps the story, and it opens again where the reader was',
   const again = h.panels[1];
   again.say({ type: 'ready' });
   assert.deepEqual(got(again, 'story')[0].at, { scene: 'p2', beat: 0 });
-  assert.ok(got(again, 'page').length >= 3);
+  assert.ok(got(again, 'page').length >= 5);
   assert.equal(sentWith(writer(false)).length, 1);
 });
 
@@ -1049,7 +1049,7 @@ test('code on a page is pinned in the real file, and the story can be finished, 
   again.say({ type: 'ready' });
   assert.notEqual(again, tab);
   assert.equal(got(again, 'story')[0].story.title, 'Why five tries');
-  assert.equal(got(again, 'page').length, 3);
+  assert.equal(got(again, 'page').length, 5);
   assert.equal(h.packets.length, calls);
   assert.equal(h.threads.at(-1).disposed, false);
   assert.equal(r.pinned.size, 1);
