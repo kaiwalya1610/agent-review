@@ -7,8 +7,11 @@ const read = (name, as = 'utf8') => fs.readFileSync(path.join(DIR, name), as);
 // The locked page has no origin, so it cannot load files: libraries and fonts travel inside it.
 let kit = null;
 const face = (file, range) => `@font-face{font-family:'Shantell Sans';font-weight:300 800;font-display:block;src:url(data:font/woff2;base64,${read(`vendor/${file}`, 'base64')}) format('woff2');unicode-range:${range}}`;
+// Short sounds by name, as plain Uint8Arrays like the clips: a Buffer has its own JSON form.
+const sounds = () => Object.fromEntries((fs.existsSync(path.join(DIR, 'sounds')) ? fs.readdirSync(path.join(DIR, 'sounds')) : [])
+  .filter(f => f.endsWith('.flac')).map(f => [f.slice(0, -5), new Uint8Array(read(`sounds/${f}`, null))]));
 const loadKit = () => (kit ||= {
-  type: 'kit', js: read('kit.js'), css: read('kit.css'), rough: read('vendor/rough.js'), d3: read('vendor/d3.min.js'),
+  type: 'kit', js: read('kit.js'), css: read('kit.css'), rough: read('vendor/rough.js'), d3: read('vendor/d3.min.js'), sounds: sounds(),
   fonts: [face('shantell-sans.woff2', 'U+20-FF,U+2013-2014,U+2018-201E,U+2022,U+2026,U+20AC,U+2191,U+2193,U+2212'),
     face('shantell-sans-ext.woff2', 'U+100-24F,U+20A0-20AB,U+20AD-20C0,U+2113'), face('shantell-sans-extra.woff2', 'U+3A9,U+3C0,U+2070-2089,U+2190,U+2192,U+2194-2199,U+2202-222B,U+2248-2265,U+25A0-25FF,U+2713-2714')].join('\n'),
 });

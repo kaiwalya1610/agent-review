@@ -101,7 +101,7 @@ async function project(files = FILES, { git } = {}) {
   const global = new Map([['agentReview.aiProviders', PROVIDERS]]), workspace = new Map(), secrets = new Map();
   const memento = m => ({ get: k => m.get(k), update: async (k, v) => { m.set(k, v); } });
   const context = {
-    subscriptions: [], storageUri: uri(path.join(dir, 'store')), globalState: memento(global), workspaceState: memento(workspace),
+    subscriptions: [], storageUri: uri(path.join(dir, 'store')), globalStorageUri: uri(path.join(dir, 'global')), globalState: memento(global), workspaceState: memento(workspace),
     secrets: { get: async k => secrets.get(k), store: async (k, v) => { secrets.set(k, v); }, delete: async k => { secrets.delete(k); } },
     languageModelAccessInformation: { canSendRequest: () => true },
   };
@@ -1666,145 +1666,393 @@ test('tests run on a click only, and their result goes stale with the code', asy
 
 // ---- Pictures in stories ----
 const DEFAULT_PICTURE_MODEL = 'google/gemini-nano-banana-3';
+const KEY = 'agentReview.voice.openRouterKey', CONSENT = 'agentReview.picturesConsent.v2', SEARCH_KEY = 'agentReview.openverse.key';
+const PNG = Buffer.from('89504e470d0a1a0a', 'hex');
+const DIAGRAM = { name: 'map', style: 'notebook', shape: 'wide', look: 'one workshop floor', parts: ['gate', 'queue', 'desk', 'ledger'].map(name => ({ name, label: `The ${name}`, look: `a ${name}` })) };
+const PADLOCK = { name: 'lock', find: 'padlock', shows: 'one closed padlock' };
+const signal = () => new AbortController().signal;
+
+// OpenRouter and Openverse, faked. asked lists what was requested; over[kind] replaces the usual answer.
+function net(t, over = {}, cost = {}) {
+  const real = global.fetch, asked = [], bodies = [];
+  t.after(() => { global.fetch = real; });
+  const json = (v, status = 200) => ({ ok: status < 400, status, json: async () => v, arrayBuffer: async () => Uint8Array.from(PNG).buffer });
+  const usage = kind => ({ cost: cost[kind] });
+  const usual = {
+    models: () => json({ data: [] }),
+    paint: () => json({ data: [{ b64_json: PNG.toString('base64') }], usage: usage('paint') }),
+    locate: () => json({ choices: [{ message: { content: JSON.stringify({ parts: [{ name: 'gate', box_2d: [100, 100, 400, 400] }] }) } }], usage: usage('locate') }),
+    choose: () => json({ choices: [{ message: { content: JSON.stringify({ index: 0, shows: 'A closed brass padlock.' }) } }], usage: usage('choose') }),
+    search: () => json({ results: [{ id: 'one', title: 'Lock', foreign_landing_url: 'https://example.org/lock', license: 'cc0', license_version: '1.0' }] }),
+    thumb: () => json({}),
+    token: () => json({ access_token: 'tok', expires_in: 3600 }),
+    register: () => json({ client_id: 'id-private', client_secret: 'secret-private' }),
+  };
+  global.fetch = async (url, options = {}) => {
+    const at = String(url), openverse = at.startsWith('https://api.openverse.org/');
+    const kind = at.endsWith('/images/models') ? 'models' : openverse ? (at.includes('/thumb/') ? 'thumb' : at.includes('/register/') ? 'register' : at.includes('/token/') ? 'token' : 'search')
+      : at.endsWith('/images') ? 'paint' : JSON.parse(options.body).response_format.json_schema.name === 'boxes' ? 'locate' : 'choose';
+    asked.push(kind);
+    bodies.push(String(options.body ?? ''));
+    return (over[kind] || usual[kind])(at, options);
+  };
+  const count = kind => asked.filter(k => k === kind).length;
+  return { asked, bodies, count, json, usual };
+}
+const refuse = (status, message = 'No.') => () => ({ ok: false, status, json: async () => ({ error: { message } }) });
+
 // A project whose settings can be written, with the consent dialog answered by the test.
-async function pictureHost(t, conf = {}) {
-  const { r } = await project(), host = { r, conf, asked: 0, answer: undefined };
-  r.cfg = (key, fallback) => conf[key] ?? fallback;
-  const { getConfiguration } = vs.workspace, warn = vs.window.showWarningMessage, real = global.fetch;
-  t.after(() => { vs.workspace.getConfiguration = getConfiguration; vs.window.showWarningMessage = warn; global.fetch = real; r.story = r.storyTab = null; });
+async function pictureHost(t, conf = {}, { consent = true, key = true } = {}) {
+  const { r, global: state, context } = await project(), host = { r, conf, state, context, asked: 0, answer: undefined, sent: [], warned: [] };
+  r.cfg = (k, fallback) => conf[k] ?? fallback;
+  const { getConfiguration } = vs.workspace, warn = vs.window.showWarningMessage;
+  t.after(() => { vs.workspace.getConfiguration = getConfiguration; vs.window.showWarningMessage = warn; r.story = r.storyTab = null; });
   vs.workspace.getConfiguration = () => ({ get: k => conf[k], update: async (k, v) => { if (v === undefined) delete conf[k]; else conf[k] = v; } });
-  vs.window.showWarningMessage = async () => { host.asked++; return host.answer; };
+  vs.window.showWarningMessage = async (message, o) => { host.asked++; host.warned.push(`${message}\n${o.detail}`); return host.answer; };
+  r.imageModels = [{ id: 'listed/so-none-is-fetched', ratios: [], sizes: [] }];
+  if (consent) state.set(CONSENT, true);
+  if (key) await r.context.secrets.store(KEY, 'sk-or-private');
+  host.start = () => { host.sent.length = 0; r.storyTab = { send: m => host.sent.push(m), dispose() {} }; return r.story = {}; };
   return host;
 }
 
 test('picture settings: a key and consent are needed, and the key never reaches the page', async t => {
-  const host = await pictureHost(t), { r, conf } = host, KEY = 'agentReview.voice.openRouterKey', secrets = r.context.secrets;
-  const save = o => r.handleAi({ action: 'saveImages', enabled: true, model: '', style: 'auto', transparency: 'auto', perStory: 3, apiKey: '', ...o });
+  const host = await pictureHost(t, {}, { consent: false, key: false }), { r, conf, state } = host, secrets = r.context.secrets;
+  const save = o => r.handleAi({ action: 'saveImages', enabled: true, model: '', style: 'auto', perStory: 3, apiKey: '', ...o });
 
   await save();
   assert.deepEqual([host.asked, conf, r.aiNotice], [0, {}, 'Enter an OpenRouter API key first.']);
   await save({ apiKey: 'sk-or-private', style: 'comic' });
-  assert.deepEqual([host.asked, conf, await secrets.get(KEY), r.aiNotice], [1, {}, undefined, 'Picture settings not changed.']);
+  assert.deepEqual([host.asked, conf, await secrets.get(KEY), r.aiNotice, state.get(CONSENT)], [1, {}, undefined, 'Picture settings not changed.', undefined]);
+  assert.match(host.warned[0], /OpenRouter gets[\s\S]*Openverse gets[\s\S]*secrets are removed[\s\S]*50 cents/);
   host.answer = 'Use pictures';
   await save({ apiKey: ' sk-or-private ', style: 'comic', perStory: 5 });
-  assert.deepEqual([host.asked, conf, await secrets.get(KEY)], [2, { 'images.enabled': true, 'images.style': 'comic', 'images.perStory': 5 }, 'sk-or-private']);
-  await save({ model: 'g/banana', style: 'nope', transparency: 'no', perStory: 99 });
-  assert.deepEqual([host.asked, conf['images.model'], conf['images.style'], conf['images.transparency'], conf['images.perStory']], [2, 'g/banana', 'comic', undefined, 5], 'what is not allowed is ignored; asked once');
+  assert.deepEqual([host.asked, conf, await secrets.get(KEY), state.get(CONSENT)], [2, { 'images.enabled': true, 'images.style': 'comic', 'images.perStory': 5 }, 'sk-or-private', true]);
+  await save({ model: 'g/banana', style: 'nope', perStory: 99 });
+  assert.deepEqual([host.asked, conf['images.model'], conf['images.style'], conf['images.perStory']], [2, 'g/banana', 'comic', 5], 'what is not allowed is ignored; asked once');
   await save();
   assert.equal('images.model' in conf, false, 'blank goes back to the default');
 
   const ai = await r.getAiState();
-  assert.deepEqual([ai.images.enabled, ai.images.hasKey, ai.images.model], [true, true, DEFAULT_PICTURE_MODEL]);
+  assert.deepEqual([ai.images.enabled, ai.images.hasKey, ai.images.hasSearchKey, ai.images.sounds, ai.images.model, 'transparency' in ai.images], [true, true, false, true, DEFAULT_PICTURE_MODEL, false]);
   assert.deepEqual(ai.images.styles[0], { id: 'auto', label: 'Let the writer choose' });
   assert.doesNotMatch(JSON.stringify(ai), /sk-or-private/);
 
-  Object.assign(conf, { 'images.style': 'toString', 'images.transparency': 7, 'images.perStory': 'lots', 'images.model': '  ' });
-  assert.deepEqual(await r.imageOptions(), { apiKey: 'sk-or-private', model: DEFAULT_PICTURE_MODEL, style: 'auto', transparency: 'auto', most: 3 });
+  Object.assign(conf, { 'images.style': 'toString', 'images.transparency': 'cutout', 'images.perStory': 'lots', 'images.model': '  ' });
+  assert.deepEqual(await r.imageOptions(), { apiKey: 'sk-or-private', model: DEFAULT_PICTURE_MODEL, style: 'auto', most: 3 });
   for (const [set, used] of [[99, 8], [0, 1], [2.6, 3]]) { conf['images.perStory'] = set; assert.equal((await r.imageOptions()).most, used); }
 
   await r.handleAi({ action: 'clearVoiceKey' });
   assert.deepEqual([conf['images.enabled'], await secrets.get(KEY), await r.imageOptions()], [undefined, undefined, null]);
 });
 
-test('a picture that cannot be made never stops a story, and painting gives up', async t => {
-  const { r, conf } = await pictureHost(t), sent = [];
-  const art = { kind: 'cutout', style: 'notebook', shape: 'square', seeThrough: true, parts: [{ name: 'box', look: 'a box' }] };
-  const png = Buffer.from('89504e470d0a1a0a', 'hex');
-  const good = { ok: true, json: async () => ({ data: [{ b64_json: png.toString('base64') }] }) };
-  const bad = status => ({ ok: false, status, json: async () => ({ error: { message: 'No.' } }) });
-  let replies = [], calls = 0;
-  global.fetch = async () => { calls++; const next = replies.shift(); if (next instanceof Error) throw next; return next; };
-  r.imageModels = [{ id: 'listed/so-none-is-fetched', seeThrough: false, ratios: [], formats: [] }];
-  const start = () => { calls = 0; sent.length = 0; r.storyTab = { send: m => sent.push(m) }; return r.story = {}; };
-  const signal = new AbortController().signal, paint = story => r.paintPicture(story, art, signal);
-
-  assert.equal(await paint(start()), null);
-  assert.equal(calls, 0, 'off: no request');
-  conf['images.enabled'] = true;
-  assert.equal(await paint(start()), null);
-  assert.equal(calls, 0, 'no key: no request');
-  await r.context.secrets.store('agentReview.voice.openRouterKey', 'sk-or-private');
-
-  let story = start(); replies = [bad(402)];
-  assert.deepEqual([await paint(story), await paint(story), calls], [null, null, 1]);
-  assert.deepEqual(sent, [{ type: 'notice', text: 'OpenRouter: No. Drawing by hand instead.' }]);
-
-  story = start(); replies = [bad(500), good, bad(500), bad(500)];
-  const got = [];
-  for (let i = 0; i < 5; i++) got.push(await paint(story));
-  assert.deepEqual([got, calls, sent.length], [[null, png, null, null, null], 4, 1], 'a success starts the count again');
-
-  // Switched off while the list of models is being fetched.
-  const list = r.listImageModels;
-  r.listImageModels = async () => { conf['images.enabled'] = false; return r.imageModels; };
-  assert.deepEqual([await paint(start()), calls], [null, 0]);
-  Object.assign(r, { listImageModels: list }); conf['images.enabled'] = true;
-
-  const stop = new AbortController(); story = start(); stop.abort(); replies = [new Error('gone')];
-  await assert.rejects(r.paintPicture(story, art, stop.signal), /gone/);
-  assert.deepEqual([story.unpainted, sent.length], [undefined, 0]);
+test('pictures switched on before this consent send nothing until it is given, and the card asks for it', async t => {
+  const host = await pictureHost(t, { 'images.enabled': true }, { consent: false }), { r, conf } = host, web = net(t);
+  assert.equal(await r.imageOptions(), null);
+  const story = host.start();
+  assert.deepEqual([await r.paintPicture(story, DIAGRAM, signal()), await r.findObject(story, PADLOCK, signal()), web.asked], [null, null, []]);
+  await r.handleAi({ action: 'saveImages', enabled: true, model: '', style: 'auto', perStory: 3, apiKey: '' });
+  assert.deepEqual([host.asked, conf['images.enabled'], r.aiNotice], [1, undefined, 'Pictures are switched off.'], 'no switches them off');
 });
 
-test('the pictures of one story stay under 50 cents, whatever the model costs', async t => {
-  const { r } = await pictureHost(t, { 'images.enabled': true }), png = Buffer.from('89504e470d0a1a0a', 'hex').toString('base64');
-  const art = { kind: 'cutout', style: 'notebook', shape: 'square', seeThrough: true, parts: [{ name: 'box', look: 'a box' }] };
-  await r.context.secrets.store('agentReview.voice.openRouterKey', 'sk-or-private');
-  r.imageModels = [{ id: 'listed/so-none-is-fetched', seeThrough: false, ratios: [], formats: [], sizes: [] }];
-  for (const [cost, most] of [[.05, 8], [.134, 3], [.24, 2], [undefined, 3]]) {
-    let calls = 0; const story = r.story = {};
-    global.fetch = async () => { calls++; return { ok: true, json: async () => ({ data: [{ b64_json: png }], usage: { cost } }) }; };
-    for (let i = 0; i < 8; i++) await r.paintPicture(story, art, new AbortController().signal);
-    assert.equal(calls, most, `at ${cost}`);
-    assert.ok(story.spent <= .5, `spent ${story.spent}`);
+test('a diagram is painted and its parts are located; one that cannot be located is still shown', async t => {
+  const host = await pictureHost(t, { 'images.enabled': true }), { r } = host, over = {}, web = net(t, over, { paint: .1, locate: .02 }), logs = [];
+  r.log = m => logs.push(String(m));
+  let story = host.start(), picture = await r.paintPicture(story, DIAGRAM, signal());
+  assert.deepEqual([picture.subarray(0, 8), picture.boxes, web.asked], [PNG, { gate: [.1, .1, .3, .3] }, ['paint', 'locate']]);
+  assert.ok(Math.abs(story.spent - .12) < 1e-9, `${story.spent}`);
+
+  over.locate = refuse(500);
+  story = host.start(); picture = await r.paintPicture(story, DIAGRAM, signal());
+  assert.deepEqual([picture.subarray(0, 8), picture.boxes, story.unpainted, host.sent], [PNG, undefined, 0, []]);
+  assert.ok(Math.abs(story.spent - .11) < 1e-9, 'a failed look counts as a cent');
+  assert.match(logs.join('\n'), /OpenRouter: No/);
+
+  const stop = new AbortController(); over.locate = () => { stop.abort(); throw new Error('gone'); };
+  await assert.rejects(r.paintPicture(host.start(), DIAGRAM, stop.signal), /gone/);
+});
+
+test('a diagram that cannot be painted never stops a story, and painting gives up', async t => {
+  const host = await pictureHost(t), { r, conf } = host, replies = [], over = { paint: () => { const next = replies.shift(); if (next instanceof Error) throw next; return next(); } }, web = net(t, over);
+  const good = web.usual.paint, bad = refuse, paint = story => r.paintPicture(story, DIAGRAM, signal());
+
+  assert.equal(await paint(host.start()), null);
+  assert.deepEqual(web.asked, [], 'off: no request');
+  conf['images.enabled'] = true;
+
+  let story = host.start(); replies.push(bad(402));
+  assert.deepEqual([await paint(story), await paint(story), web.count('paint')], [null, null, 1]);
+  assert.deepEqual(host.sent, [{ type: 'notice', text: 'OpenRouter: No. Drawing by hand instead.' }]);
+
+  story = host.start(); web.asked.length = 0; replies.push(bad(500), good, bad(500), bad(500));
+  const got = [];
+  for (let i = 0; i < 5; i++) got.push(!!await paint(story));
+  assert.deepEqual([got, web.count('paint'), host.sent.length], [[false, true, false, false, false], 4, 1], 'a success starts the count again');
+
+  // Switched off while the list of models is being fetched.
+  web.asked.length = 0;
+  const list = r.listImageModels;
+  r.listImageModels = async () => { conf['images.enabled'] = false; return r.imageModels; };
+  assert.deepEqual([await paint(host.start()), web.asked], [null, []]);
+  r.listImageModels = list; conf['images.enabled'] = true;
+
+  const stop = new AbortController(); story = host.start(); stop.abort(); replies.push(new Error('gone'));
+  await assert.rejects(r.paintPicture(story, DIAGRAM, stop.signal), /gone/);
+  assert.deepEqual([story.unpainted, host.sent.length], [undefined, 0]);
+});
+
+test('the pictures of one story stay under 50 cents, locating included, and a bought one is always shown', async t => {
+  const host = await pictureHost(t, { 'images.enabled': true }), { r } = host, cost = {}, web = net(t, {}, cost);
+  for (const [paint, locate, paints, locates] of [[.05, .01, 8, 8], [.134, .01, 3, 3], [.24, .02, 2, 1], [undefined, undefined, 3, 3]]) {
+    Object.assign(cost, { paint, locate }); web.asked.length = 0;
+    const story = host.start(), got = [];
+    for (let i = 0; i < 8; i++) got.push(await r.paintPicture(story, DIAGRAM, signal()));
+    assert.deepEqual([web.count('paint'), web.count('locate'), got.filter(Boolean).length], [paints, locates, paints], `at ${paint}`);
+    assert.ok(story.spent <= .5 + 1e-9, `spent ${story.spent}`);
   }
 });
 
-test('a story is told which pictures it may ask for, never the key', async t => {
-  const { r } = await storyHost(), real = global.fetch, own = r.cfg.bind(r), conf = {}, given = [];
-  t.after(() => { global.fetch = real; });
-  global.fetch = async () => { throw new Error('no network in tests'); };
-  r.cfg = (key, fallback) => key.startsWith('images.') ? conf[key] ?? fallback : own(key, fallback);
-  await r.context.secrets.store('agentReview.voice.openRouterKey', 'sk-or-private');
-  const newStory = r.newStory.bind(r);
-  r.newStory = (...a) => { const story = newStory(...a), begin = story.begin; story.begin = how => { given.push(how.pictures); return begin(how); }; return story; };
-  await askStory({ r, change: () => r.changes[0] });
-  conf['images.enabled'] = true;
-  await askStory({ r, change: () => r.changes[0] });
-  assert.deepEqual(given, [null, { most: 3, style: 'auto', transparency: 'auto' }]);
+test('an object is chosen once and saved; past the limit nothing is chosen, and that is not remembered', async t => {
+  const host = await pictureHost(t, { 'images.enabled': true }), { r, context } = host, web = net(t, {}, { choose: .03 });
+  let story = host.start();
+  let found = await r.findObject(story, PADLOCK, signal());
+  assert.deepEqual([found.shows, found.source.url, story.spent, web.count('search'), web.count('choose')], ['A closed brass padlock.', 'https://example.org/lock', .03, 1, 1]);
+  assert.ok(fs.readdirSync(path.join(context.globalStorageUri.fsPath, 'stock')).length, 'kept for all projects');
+
+  story = host.start(); story.spent = .5; web.asked.length = 0;
+  found = await r.findObject(story, PADLOCK, signal());
+  assert.deepEqual([found.shows, web.asked], ['A closed brass padlock.', []], 'a saved one is free');
+
+  const open = { ...PADLOCK, shows: 'one open padlock' };
+  assert.deepEqual([await r.findObject(story, open, signal()), web.count('choose'), story.unfound, host.sent], [null, 0, 0, []]);
+  assert.ok(await r.findObject(host.start(), open, signal()), 'chosen later, not remembered as nothing');
+  assert.equal(web.count('choose'), 1);
 });
 
-test('a story with a picture is told, saved and opened again without paying twice', async t => {
-  const p = await storyHost(), { r } = p, real = global.fetch, own = r.cfg.bind(r), png = Buffer.from('89504e470d0a1a0a', 'hex'), conf = { 'images.enabled': true };
-  t.after(() => { global.fetch = real; });
-  let painted = 0;
-  global.fetch = async url => {
-    if (!String(url).endsWith('/images')) return { ok: true, json: async () => ({ data: [] }) };
-    painted++;
-    return { ok: true, json: async () => ({ data: [{ b64_json: png.toString('base64') }] }) };
+test('what is spent while a diagram is painted is not lost', async t => {
+  const host = await pictureHost(t, { 'images.enabled': true }), { r } = host, over = {}, web = net(t, over, { paint: .1, locate: .02, choose: .03 });
+  let release;
+  over.paint = () => new Promise(done => { release = () => done(web.usual.paint()); });
+  const story = host.start(), painting = r.paintPicture(story, DIAGRAM, signal());
+  await until(() => release);
+  await r.findObject(story, PADLOCK, signal());
+  release(); await painting;
+  assert.ok(Math.abs(story.spent - .15) < 1e-9, `${story.spent}`);
+});
+
+test('a picture that was paid for counts, also when it cannot be used or the story is closed meanwhile; a refused one does not', async t => {
+  const host = await pictureHost(t, { 'images.enabled': true }), { r } = host, over = {}, web = net(t, over, { choose: .04 }), near = (v, want, why) => assert.ok(Math.abs(v - want) < 1e-9, `${why}: ${v}`);
+  over.paint = () => web.json({ data: [{ b64_json: Buffer.from('<svg/>').toString('base64') }], usage: { cost: .3 } });
+  let story = host.start();
+  assert.equal(await r.paintPicture(story, DIAGRAM, signal()), null);
+  near(story.spent, .3, 'a picture that cannot be read');
+  over.paint = refuse(500); story = host.start();
+  await r.paintPicture(story, DIAGRAM, signal());
+  near(story.spent, 0, 'refused');
+  const stop = new AbortController(); let spentAtClose;
+  story = host.start();
+  over.paint = () => { spentAtClose = story.spent; stop.abort(); throw new Error('gone'); };
+  await assert.rejects(r.paintPicture(story, DIAGRAM, stop.signal), /gone/);
+  near(spentAtClose, .15, 'counted before it is sent'); near(story.spent, .15, 'and kept when stopped');
+  over.choose = () => web.json({ choices: [{ message: { content: 'no JSON' } }], usage: { cost: .04 } }); story = host.start();
+  await r.findObject(story, PADLOCK, signal());
+  near(story.spent, .04, 'an unreadable choice');
+});
+
+test('out of searches, an object saved earlier is still shown', async t => {
+  const host = await pictureHost(t, { 'images.enabled': true }), { r } = host, over = {}, web = net(t, over), story = host.start(), box = { name: 'box', find: 'mailbox', shows: 'a mailbox' };
+  await r.findObject(story, PADLOCK, signal());
+  over.search = refuse(429);
+  assert.equal(await r.findObject(story, box, signal()), null);
+  web.asked.length = 0;
+  assert.ok(await r.findObject(story, PADLOCK, signal()));
+  assert.equal(await r.findObject(story, box, signal()), null);
+  assert.deepEqual([web.asked, host.sent.filter(m => m.type === 'notice').length], [[], 1]);
+});
+
+test('pictures switched off while objects are looked for: nothing more is sent to Openverse', async t => {
+  const host = await pictureHost(t, { 'images.enabled': true }), { r, conf } = host, over = {}, web = net(t, over), story = host.start();
+  over.search = () => { delete conf['images.enabled']; return web.usual.search(); };
+  const got = await Promise.all([r.findObject(story, PADLOCK, signal()), r.findObject(story, { name: 'box', find: 'mailbox', shows: 'a mailbox' }, signal())]);
+  assert.deepEqual([got, web.asked, story.unfound], [[null, null], ['search'], undefined]);
+});
+
+test('Openverse out of searches ends searching with one notice; other failures end it quietly after two', async t => {
+  const host = await pictureHost(t, { 'images.enabled': true }), { r, conf } = host, over = {}, web = net(t, over), logs = [];
+  r.log = m => logs.push(String(m));
+  const want = n => ({ name: `o${n}`, find: `thing ${Math.random()}`, shows: 'a thing' }), find = story => r.findObject(story, want(), signal());
+
+  over.search = refuse(429);
+  let story = host.start();
+  assert.deepEqual([await find(story), await find(story), web.count('search')], [null, null, 1]);
+  assert.equal(host.sent.length, 1);
+  assert.match(host.sent[0].text, /Get more searches.*AI tab/);
+  assert.ok(h.statuses.some(m => /Get more searches/.test(m)));
+
+  await r.context.secrets.store(SEARCH_KEY, JSON.stringify({ id: 'i', secret: 's' }));
+  await find(host.start());
+  assert.match(host.sent[0].text, /Get more searches.*click the link in the email/);
+
+  delete over.search; web.asked.length = 0; story = host.start();
+  over.search = refuse(500);
+  await find(story);
+  over.search = () => web.json({ results: [] }); // nothing fits is not a failure
+  await find(story);
+  over.search = refuse(500);
+  await find(story); await find(story); await find(story);
+  assert.deepEqual([web.count('search'), host.sent, story.unpainted], [4, [], undefined]);
+  assert.match(logs.join('\n'), /Openverse: HTTP 500/);
+
+  delete over.search; over.choose = refuse(500); story = host.start();
+  await find(story);
+  assert.equal(story.spent, .01, 'a failed choice counts as a cent');
+  over.choose = refuse(402); web.asked.length = 0; story = host.start();
+  await find(story); await find(story);
+  assert.deepEqual([web.count('choose'), host.sent], [1, []], 'asking again is no use');
+
+  conf['images.enabled'] = false; web.asked.length = 0;
+  assert.deepEqual([await find(host.start()), web.asked], [null, []]);
+  conf['images.enabled'] = true;
+
+  const stop = new AbortController(); over.search = () => { stop.abort(); throw new Error('gone'); };
+  story = host.start();
+  await assert.rejects(r.findObject(story, want(), stop.signal));
+  assert.equal(story.unfound, undefined);
+});
+
+test('Get more searches: the email goes only to Openverse, and neither it nor the key comes back', async t => {
+  const host = await pictureHost(t, { 'images.enabled': true }), { r } = host, over = {}, web = net(t, over), logs = [], secrets = r.context.secrets;
+  r.log = m => logs.push(String(m));
+  const ask = email => r.handleAi({ action: 'getSearches', email });
+  const seen = async () => JSON.stringify([await r.getAiState(), r.aiNotice, logs, h.statuses, h.posts]);
+
+  await ask('not an email');
+  assert.deepEqual([web.asked, (await r.getAiState()).images.searchError], [[], 'Enter an email address.']);
+  over.register = refuse(400);
+  await ask('me@private.example');
+  assert.equal((await r.getAiState()).images.searchError, 'Openverse did not accept that. Check the email address, or try again later.');
+  assert.doesNotMatch(await seen(), /private\.example/);
+
+  delete over.register;
+  await ask(' me@private.example ');
+  assert.equal(JSON.parse(web.bodies.at(-1)).email, 'me@private.example');
+  assert.deepEqual(JSON.parse(await secrets.get(SEARCH_KEY)), { id: 'id-private', secret: 'secret-private' });
+  assert.match(r.aiNotice, /Click the link/);
+  const ai = await r.getAiState();
+  assert.deepEqual([ai.images.hasSearchKey, ai.images.searchError], [true, '']);
+  assert.doesNotMatch(await seen(), /private\.example|id-private|secret-private/);
+
+  await r.handleAi({ action: 'removeSearchKey' });
+  assert.deepEqual([await secrets.get(SEARCH_KEY), (await r.getAiState()).images.hasSearchKey], [undefined, false]);
+});
+
+test('the story tab is told about sounds when a story starts, after a reload, and when the setting changes', async t => {
+  const { tab, r } = await told();
+  assert.deepEqual(got(tab, 'sounds'), [{ type: 'sounds', on: true }]);
+  tab.say({ type: 'ready' }); // loaded a second time
+  await until(() => got(tab, 'sounds').length === 2);
+
+  const own = r.cfg.bind(r), { onDidChangeConfiguration } = vs.workspace;
+  t.after(() => { vs.workspace.onDidChangeConfiguration = onDidChangeConfiguration; });
+  let changed;
+  vs.workspace.onDidChangeConfiguration = f => { changed = f; return disp; };
+  const memento = { get: () => undefined, update: async () => {} };
+  const live = await activate({ subscriptions: [], storageUri: uri(fs.mkdtempSync(path.join(os.tmpdir(), 'art-op0-'))), globalState: memento, workspaceState: memento });
+  const sent = [], stale = [];
+  live.cfg = (k, fallback) => k === 'story.sounds' ? false : own(k, fallback);
+  live.storyTab = { send: m => sent.push(m), dispose() {} };
+  live.envChanged = c => stale.push(c);
+  await changed({ affectsConfiguration: k => ['agentReview', 'agentReview.story', 'agentReview.story.sounds'].includes(k) });
+  assert.deepEqual([sent, stale], [[{ type: 'sounds', on: false }], []], 'the voice is left alone');
+  live.storyTab = null;
+});
+
+test('the sounds switch in the card is saved', async t => {
+  const { r, conf } = await pictureHost(t);
+  await r.handleAi({ action: 'setSounds', on: false });
+  assert.deepEqual([conf['story.sounds'], (await r.getAiState()).images.sounds], [false, false]);
+});
+
+// A story host whose settings can be written, for the whole way from question to page.
+async function illustrated(t, options) {
+  const host = await pictureHost(t, { 'images.enabled': true }, options), { r } = host;
+  r.storyTab = null;
+  const first = { ...STORY.pages[0], diagram: { ...DIAGRAM, why: 'the pen cannot' }, objects: [PADLOCK] };
+  const script = { ...STORY, pages: [first, ...STORY.pages.slice(1)] };
+  const wrote = [];
+  h.reply = packet => {
+    if (!packet.instructions.startsWith('You write')) return packet.instructions.startsWith(artist) ? `<script>pen.image('map', 0, 0, 9, 9); pen.image('lock', 0, 0, 9, 9)</script>` : ANSWER;
+    const pictured = /\nPictures\n/.test(packet.instructions); // a follow-up's instructions say more than writer(false)
+    wrote.push(pictured);
+    return pictured ? script : STORY;
   };
-  r.cfg = (key, fallback) => key.startsWith('images.') ? conf[key] ?? fallback : own(key, fallback);
-  await r.context.secrets.store('agentReview.voice.openRouterKey', 'sk-or-private');
-  const script = { ...STORY, pages: STORY.pages.map((x, i) => (i ? x : { ...x, picture: { kind: 'sheet', style: 'comic', why: 'the pen cannot', parts: [{ name: 'gateway', look: 'a gate' }, { name: 'queue', look: 'a line' }] } })) };
-  const isWriter = i => /\nPictures\n/.test(i), isArtist = i => i.startsWith(artist);
-  h.reply = packet => isWriter(packet.instructions) ? script : isArtist(packet.instructions) ? `<script>pen.image('gateway', 0, 0, 9, 9)</script>` : ANSWER;
-  await askStory(p);
-  const tab = h.panels.at(-1), first = x => got(x, 'page').find(m => m.scene === 'p1');
-  tab.say({ type: 'ready' });
-  await until(() => first(tab));
-  assert.deepEqual([painted, first(tab).pictures.length, first(tab).pictures[0].names], [1, 1, ['gateway', 'queue']]);
-  assert.deepEqual(Buffer.from(first(tab).pictures[0].bytes), png);
-  await until(() => got(tab, 'page').length >= 3);
+  const p = { r, change: () => r.changes[0] };
+  return Object.assign(host, { wrote, ask: async () => {
+    r.storyTab = null; // a new tab, so its pages are this story's
+    await askStory(p);
+    const tab = h.panels.at(-1);
+    tab.say({ type: 'ready' });
+    await until(() => got(tab, 'page').length >= 3);
+    return tab;
+  } });
+}
+const page1 = tab => got(tab, 'page').find(m => m.scene === 'p1');
+
+test('someone who had pictures on is asked once when a story starts; no leaves the story going', async t => {
+  const host = await illustrated(t, { consent: false }), { r, conf, state, wrote } = host, web = net(t);
+  const tab = await host.ask();
+  assert.deepEqual([host.asked, conf['images.enabled'], state.get(CONSENT), web.asked, wrote], [1, undefined, undefined, [], [false]]);
+  assert.ok(page1(tab));
+  await host.ask();
+  assert.equal(host.asked, 1, 'switched off, so not asked again');
+
+  conf['images.enabled'] = true; host.answer = 'Use pictures';
+  await host.ask();
+  assert.deepEqual([host.asked, state.get(CONSENT), wrote.at(-1), web.count('paint')], [2, true, true, 1]);
+  await host.ask();
+  assert.equal(host.asked, 2);
+  assert.ok(r.story.script);
+});
+
+test('a story with a diagram and an object is told, saved and opened again without paying twice', async t => {
+  const host = await illustrated(t), { r, state } = host, web = net(t, {}, { paint: .1, locate: .02, choose: .03 });
+  const tab = await host.ask(), names = x => page1(x).pictures.map(p => p.names[0]).sort();
+  assert.deepEqual(names(tab), ['lock', 'map']);
+  assert.deepEqual(page1(tab).pictures.find(p => p.names[0] === 'map').boxes, { gate: { label: 'The gate', box: [.1, .1, .3, .3] } });
+  assert.deepEqual(['paint', 'locate', 'search', 'choose'].map(web.count), [1, 1, 1, 1]);
   assert.ok(h.packets.every(x => !x.includes('sk-or-private')));
 
   await r.saveStory(r.story);
   await until(() => r.wt.project().saved.length === 1);
   const [{ id }] = r.wt.project().saved;
   await r.handleWalkthrough({ action: 'resumeReview', end: true });
-  await r.handleWalkthrough({ action: 'openSaved', id });
-  const again = h.panels.at(-1);
-  again.say({ type: 'ready' });
-  await until(() => first(again));
+  web.asked.length = 0;
+  const reopen = async () => {
+    await r.handleWalkthrough({ action: 'openSaved', id });
+    const again = h.panels.at(-1);
+    again.say({ type: 'ready' });
+    await until(() => page1(again));
+    return again;
+  };
+  const again = await reopen();
   assert.notEqual(again, tab);
-  assert.deepEqual(Buffer.from(first(again).pictures[0].bytes), png);
-  assert.equal(painted, 1);
+  assert.deepEqual([names(again), web.asked, got(again, 'sounds').length], [['lock', 'map'], [], 1]);
+  assert.ok(Math.abs(r.story.spent - .15) < 1e-9, 'what it cost is remembered');
+
+  // The dearest painting is remembered too, so a story opened again cannot buy one that would take it past the limit.
+  Object.assign(r.story, { spent: .45, dearest: .2 });
+  await r.saveStory(r.story);
+  await r.storyWrites;
+  await r.handleWalkthrough({ action: 'resumeReview', end: true });
+  for (const f of fs.readdirSync(path.join(r.storage, 'stories', id)).filter(f => f.endsWith('-map.picture'))) fs.rmSync(path.join(r.storage, 'stories', id, f));
+  await reopen();
+  assert.deepEqual([web.asked, r.story.dearest], [[], .2]);
+
+  // Without this consent, an opened story asks for nothing, even for pictures it has lost.
+  await r.handleWalkthrough({ action: 'resumeReview', end: true });
+  const dir = path.join(r.storage, 'stories', id);
+  for (const f of fs.readdirSync(dir).filter(f => f.endsWith('.picture'))) fs.rmSync(path.join(dir, f));
+  state.delete(CONSENT);
+  const bare = await reopen();
+  assert.deepEqual([web.asked, page1(bare).pictures], [[], undefined]);
 });

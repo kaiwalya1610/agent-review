@@ -1672,31 +1672,29 @@ function client() {
 
   function picturesCard(v, checkRow, field) {
     const d = ui.aiDrafts.images || (ui.aiDrafts.images = { apiKey: '' });
-    if (!d.touched) Object.assign(d, { enabled: v.enabled, model: v.model, style: v.style, transparency: v.transparency, perStory: v.perStory });
+    if (!d.touched) Object.assign(d, { enabled: v.enabled, model: v.model, style: v.style, perStory: v.perStory });
     const set = (k, value) => { d.touched = true; d[k] = value; };
 
     const card = el('section', `ai-card ai-voice${v.enabled ? ' on' : ''}`);
     card.setAttribute('aria-label', 'Story pictures');
     const form = el('div', 'ai-form');
-    form.append(checkRow('ai|images|enabled', 'Paint a picture where a drawing is not enough', d.enabled, on => { set('enabled', on); d.error = ''; renderAi(); }));
+    form.append(checkRow('ai|images|enabled', 'Let stories paint diagrams and find pictures', d.enabled, on => { set('enabled', on); d.error = ''; renderAi(); }));
     if (d.enabled) {
       form.append(
-        el('p', 'small dim', 'A description of the picture, written from your code, result files and question, is sent to OpenRouter, with known secrets removed. Each picture costs credits.'),
+        el('p', 'small dim', 'OpenRouter paints diagrams of your project and chooses pictures of everyday things from Openverse. It gets names from your code and the pictures to choose from; Openverse gets a few search words. Known secrets are removed. This costs credits, about 50 cents at most for one story.'),
         field(v.hasKey ? 'OpenRouter API key (saved in SecretStorage, shared with the voice)' : 'OpenRouter API key (stored in SecretStorage, shared with the voice)', 'ai|images|key', d.apiKey, v.hasKey ? 'Leave blank to keep saved key' : 'sk-or-\u2026', x => { set('apiKey', x); }, 'password'),
       );
       if (!v.models && !ui.imageModelsAsked) { ui.imageModelsAsked = true; postAi('loadImageModels'); }
       const models = (v.models || []).filter(m => !m.id.endsWith(':batch'));
       const model = models.find(m => m.id === d.model);
       if (models.length) {
-        const ids = models.map(m => [m.id, m.seeThrough ? `${m.id} \u00b7 see-through by itself` : m.id]);
+        const ids = models.map(m => [m.id, m.id]);
         if (!model) ids.unshift([d.model, d.model ? `${d.model} (not listed)` : 'Choose a model']);
         form.append(pick('Model', 'ai|images|model', d.model, ids, x => { set('model', x); renderAi(); }));
       } else form.append(field('Model', 'ai|images|model', d.model, 'Blank uses the default', x => set('model', x)));
-      if (model && d.transparency !== 'opaque') form.append(el('p', 'small dim', model.seeThrough && d.transparency !== 'cutout' ? 'This model leaves the background out by itself.' : 'This model paints a background. Vetted cuts it out on this computer.'));
       form.append(
         pick('Style', 'ai|images|style', d.style, v.styles.map(x => [x.id, x.label]), x => set('style', x)),
-        pick('Background', 'ai|images|transparency', d.transparency, [['auto', 'See-through when it can be'], ['cutout', 'Always cut out here'], ['opaque', 'Keep a paper background']], x => { set('transparency', x); renderAi(); }),
-        pick('Most pictures in one story', 'ai|images|perStory', String(d.perStory), [1, 2, 3, 4, 5, 6, 7, 8].map(n => [String(n), String(n)]), x => set('perStory', Number(x))),
+        pick('Most diagrams in one story', 'ai|images|perStory', String(d.perStory), [1, 2, 3, 4, 5, 6, 7, 8].map(n => [String(n), String(n)]), x => set('perStory', Number(x))),
       );
     }
 
@@ -1704,12 +1702,35 @@ function client() {
     const bar = el('div', 'bar');
     bar.append(localBtn('Save', 'main small', 'ai|images|save', 'Save picture settings', () => {
       if (d.enabled && !v.hasKey && !d.apiKey.trim()) { d.error = 'Enter an OpenRouter API key first.'; renderAi(); return; }
-      const payload = { enabled: d.enabled, model: d.model, style: d.style, transparency: d.transparency, perStory: d.perStory, apiKey: d.enabled ? d.apiKey : '' };
+      const payload = { enabled: d.enabled, model: d.model, style: d.style, perStory: d.perStory, apiKey: d.enabled ? d.apiKey : '' };
       Object.assign(d, { apiKey: '', touched: false, error: '' });
       postAi('saveImages', payload);
     }));
     if (v.hasKey) bar.append(localBtn('Clear key', 'line small', 'ai|images|clearKey', 'Remove the saved OpenRouter key, which the voice uses too', () => { d.touched = false; postAi('clearVoiceKey'); }));
     form.append(bar);
+
+    // A draft of its own, so typing an email does not count as editing the settings above.
+    const more = ui.aiDrafts.searches || (ui.aiDrafts.searches = { email: '', error: '' });
+    if (v.hasSearchKey) {
+      more.email = more.error = '';
+      form.append(
+        el('p', 'small dim', 'Registered with Openverse for more searches. If you have not yet, click the link in the email they sent.'),
+        localBtn('Remove Openverse key', 'line small', 'ai|images|removeSearches', 'Remove the saved Openverse key from this computer', () => postAi('removeSearchKey')),
+      );
+    } else if (v.enabled) {
+      form.append(
+        el('p', 'small dim', 'Your email goes to Openverse, and they send you a link to click. Until you click it, the daily limit is small.'),
+        field('Email for more searches', 'ai|images|email', more.email, 'you@example.com', x => { more.email = x; }),
+        localBtn('Get more searches', 'line small', 'ai|images|getSearches', 'Register with Openverse for more searches each day', () => {
+          const email = more.email.trim();
+          more.error = email ? '' : 'Enter an email address.';
+          if (email) postAi('getSearches', { email }); else renderAi();
+        }),
+      );
+      const text = more.error || v.searchError;
+      if (text) { const e = el('div', 'small ai-test no', text); e.setAttribute('role', 'alert'); form.append(e); }
+    }
+    form.append(checkRow('ai|images|sounds', 'Play short sounds while a story is read aloud', v.sounds, on => postAi('setSounds', { on })));
     card.append(el('strong', '', 'Story pictures'), form);
     return card;
   }

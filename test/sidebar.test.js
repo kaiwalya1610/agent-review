@@ -1206,17 +1206,20 @@ test('the voice card edits, saves and plays the walkthrough voice', () => {
 
 test('the pictures card saves the settings, asks for a key and keeps what is being edited', () => {
   const p = page(); p.draw(state()); p.key('4');
-  const images = { enabled: false, model: 'g/lite', models: null, style: 'auto', styles: [{ id: 'auto', label: 'Let the writer choose' }, { id: 'comic', label: 'Comic' }], transparency: 'auto', perStory: 3, hasKey: false };
+  const images = { enabled: false, model: 'g/lite', models: null, style: 'auto', styles: [{ id: 'auto', label: 'Let the writer choose' }, { id: 'comic', label: 'Comic' }], perStory: 3, hasKey: false, hasSearchKey: false, searchError: '', sounds: true };
   const ai = o => ({ kind: 'ai', trusted: true, providers: [], chain: [], images: { ...images, ...o } });
   const choose = (key, value) => { const n = p.byKey(key); n.value = value; n.onchange(); };
   const tick = on => { const n = p.byKey('ai|images|enabled'); n.checked = on; n.onchange(); };
   p.draw(ai());
   assert.equal(p.byKey('ai|images|model'), undefined);
   assert.equal(p.byKey('ai|images|clearKey'), undefined);
+  assert.match(p.root.textContent, /Story pictures.*Let stories paint diagrams and find pictures/);
   tick(true);
   assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'loadImageModels' });
   assert.equal(p.byKey('ai|images|model').tag, 'input', 'without a list the name is typed');
-  assert.match(p.root.textContent, /Each picture costs credits/);
+  assert.match(p.root.textContent, /This costs credits, about 50 cents at most for one story/);
+  assert.match(p.root.textContent, /Most diagrams in one story/);
+  assert.equal(p.byKey('ai|images|transparency'), undefined);
   const before = p.sent.length;
   p.clickKey('ai|images|save');
   assert.equal(p.sent.length, before, 'nothing is sent without a key');
@@ -1225,25 +1228,49 @@ test('the pictures card saves the settings, asks for a key and keeps what is bei
   p.draw(ai()); // a late update keeps what is being edited
   assert.deepEqual([p.byKey('ai|images|enabled').checked, p.byKey('ai|images|style').value, p.byKey('ai|images|perStory').value], [true, 'comic', '5']);
   p.clickKey('ai|images|save');
-  assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'saveImages', enabled: true, model: 'g/lite', style: 'comic', transparency: 'auto', perStory: 5, apiKey: 'sk-or-1' });
+  assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'saveImages', enabled: true, model: 'g/lite', style: 'comic', perStory: 5, apiKey: 'sk-or-1' });
   p.draw(ai({ enabled: true, hasKey: true }));
   assert.equal(p.byKey('ai|images|key').value, '', 'the key does not stay on the page');
 
-  const models = [{ id: 'g/banana', seeThrough: true }, { id: 'g/banana:batch', seeThrough: true }, { id: 'g/lite', seeThrough: false }];
+  const models = [{ id: 'g/banana' }, { id: 'g/banana:batch' }, { id: 'g/lite' }];
   p.draw(ai({ enabled: true, hasKey: true, models }));
-  assert.deepEqual(p.byKey('ai|images|model').kids.map(o => o.textContent), ['g/banana \u00b7 see-through by itself', 'g/lite']);
-  assert.match(p.root.textContent, /This model paints a background/);
-  choose('ai|images|model', 'g/banana');
-  assert.match(p.root.textContent, /This model leaves the background out by itself/);
-  choose('ai|images|transparency', 'cutout');
-  assert.match(p.root.textContent, /This model paints a background/);
-  choose('ai|images|transparency', 'opaque');
-  assert.doesNotMatch(p.root.textContent, /This model (paints|leaves)/);
-  p.clickKey('ai|images|save');
+  assert.deepEqual(p.byKey('ai|images|model').kids.map(o => o.textContent), ['g/banana', 'g/lite']);
   p.draw(ai({ enabled: true, hasKey: true, models, model: 'my/own' }));
   assert.match(p.byKey('ai|images|model').textContent, /my\/own \(not listed\)/);
   p.clickKey('ai|images|clearKey');
   assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'clearVoiceKey' });
+});
+
+test('sounds can be switched with pictures off, and more searches are asked for with an email', () => {
+  const p = page(); p.draw(state()); p.key('4');
+  const images = { enabled: false, model: 'g/lite', models: [], style: 'auto', styles: [], perStory: 3, hasKey: true, hasSearchKey: false, searchError: '', sounds: true };
+  const ai = o => ({ kind: 'ai', trusted: true, providers: [], chain: [], images: { ...images, ...o } });
+  p.draw(ai());
+  const box = p.byKey('ai|images|sounds');
+  assert.equal(box.checked, true);
+  box.checked = false; box.onchange();
+  assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'setSounds', on: false });
+  assert.equal(p.byKey('ai|images|email'), undefined, 'only when pictures are on');
+
+  p.draw(ai({ enabled: true }));
+  assert.match(p.root.textContent, /email goes to Openverse.*link to click.*daily limit is small/);
+  const before = p.sent.length;
+  p.clickKey('ai|images|getSearches');
+  assert.equal(p.sent.length, before, 'nothing is sent without an email');
+  p.type(p.byKey('ai|images|email'), 'me@x.org');
+  p.clickKey('ai|images|getSearches');
+  assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'getSearches', email: 'me@x.org' });
+  p.draw(ai({ enabled: true, searchError: 'Openverse could not be reached. Try again later.' }));
+  assert.match(p.root.textContent, /could not be reached/);
+  assert.equal(p.byKey('ai|images|email').value, 'me@x.org', 'kept for another try');
+
+  p.draw(ai({ enabled: true, hasSearchKey: true }));
+  assert.equal(p.byKey('ai|images|email'), undefined);
+  assert.match(p.root.textContent, /Registered with Openverse/);
+  p.clickKey('ai|images|removeSearches');
+  assert.deepEqual(p.sent.at(-1), { type: 'ai', action: 'removeSearchKey' });
+  p.draw(ai({ enabled: true }));
+  assert.equal(p.byKey('ai|images|email').value, '', 'used up once registered');
 });
 
 test('the Story or Code tour choice is remembered, and only Story adds a format to the question', () => {

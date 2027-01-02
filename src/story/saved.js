@@ -3,7 +3,7 @@
 const fs = require('fs/promises'), path = require('path'), crypto = require('crypto');
 
 const ID = /^[0-9a-f-]{36}$/;
-const SCENE = /^p\d+$/; // only pages of the script have pictures
+const FILE = /^p\d+(-[a-z][a-z0-9-]{0,30})?$/; // a page's picture or one of its assets; nothing else becomes a file name
 const readJson = file => fs.readFile(file, 'utf8').then(JSON.parse);
 // Written beside and then renamed, so closing the window halfway leaves the last good copy.
 async function write(file, data) {
@@ -22,19 +22,19 @@ function createShelf(dir) {
     },
     async save(id, about, story, painted = {}) {
       await fs.mkdir(at(id), { recursive: true, mode: 0o700 });
-      for (const [scene, bytes] of Object.entries(painted)) {
-        const file = path.join(at(id), `${scene}.picture`);
-        if (SCENE.test(scene) && !await fs.access(file).then(() => true, () => false)) await write(file, bytes); // a picture never changes
+      for (const [name, bytes] of Object.entries(painted)) {
+        const file = path.join(at(id), `${name}.picture`);
+        if (FILE.test(name) && !await fs.access(file).then(() => true, () => false)) await write(file, bytes); // a picture never changes
       }
       await writeJson(path.join(at(id), 'story.json'), story);
       await writeJson(path.join(at(id), 'about.json'), about);
     },
     async load(id) {
       const about = await readJson(path.join(at(id), 'about.json')), story = await readJson(path.join(at(id), 'story.json')), painted = {};
-      for (const sc of story.scenes || []) {
-        if (!sc.painted || !SCENE.test(sc.id)) continue;
-        const bytes = await fs.readFile(path.join(at(id), `${sc.id}.picture`)).catch(() => null); // one that cannot be read is left out
-        if (bytes) painted[sc.id] = bytes;
+      const names = (story.scenes || []).flatMap(sc => [...(sc.painted ? [sc.id] : []), ...Object.keys(sc.assets || {}).map(name => `${sc.id}-${name}`)]);
+      for (const name of names.filter(n => FILE.test(n))) {
+        const bytes = await fs.readFile(path.join(at(id), `${name}.picture`)).catch(() => null); // one that cannot be read is left out
+        if (bytes) painted[name] = bytes;
       }
       return { about, story, painted };
     },
