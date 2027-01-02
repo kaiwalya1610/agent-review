@@ -192,13 +192,13 @@
           "type": "boolean",
           "default": false,
           "scope": "application",
-          "description": "Let stories ask an OpenRouter image model for a picture where a drawing is not enough. What is sent is a brief for the picture, with the story's title and art direction and the title and narration of its page. The AI wrote all of it from your code, result files and question, and known secrets are removed. Each picture costs credits. It needs the same OpenRouter key as the voice."
+          "description": "Let stories paint diagrams of your project with an OpenRouter image model and find pictures of everyday things on Openverse. OpenRouter gets a brief for each diagram with real names from your code, the painted diagram and the pictures to choose from. Openverse gets a few search words. Known secrets are removed. It costs credits, needs the same OpenRouter key as the voice, and Vetted asks before it first sends anything from your project."
         },
         "agentReview.images.model": {
           "type": "string",
           "default": "google/gemini-nano-banana-3",
           "scope": "application",
-          "description": "OpenRouter image model that paints the pictures of a story."
+          "description": "OpenRouter image model that paints the diagrams of a story."
         },
         "agentReview.images.style": {
           "type": "string",
@@ -222,23 +222,7 @@
           ],
           "default": "auto",
           "scope": "application",
-          "description": "How the pictures of a story look."
-        },
-        "agentReview.images.transparency": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "cutout",
-            "opaque"
-          ],
-          "enumDescriptions": [
-            "The model leaves the background out if it can (for example google/gemini-nano-banana-3). Otherwise Vetted cuts it out on this computer.",
-            "Always painted on one flat colour and cut out on this computer.",
-            "Pictures keep a paper background. A picture with several objects is still cut into pieces."
-          ],
-          "default": "auto",
-          "scope": "application",
-          "description": "Whether the pictures are see-through."
+          "description": "How the diagrams of a story look."
         },
         "agentReview.images.perStory": {
           "type": "integer",
@@ -246,7 +230,13 @@
           "minimum": 1,
           "maximum": 8,
           "scope": "application",
-          "description": "Most pictures one story may ask for."
+          "description": "Most diagrams one story may ask for."
+        },
+        "agentReview.story.sounds": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Play short sounds in a story. They play only while the story is read aloud."
         }
       }
     },

@@ -44,12 +44,19 @@ const { createSpeech } = require('./story/voice');
 const { openPanel } = require('./story/panel');
 const { locate } = require('./story/pins');
 const { createShelf, ID: STORY_ID } = require('./story/saved');
-const { STYLES, TRANSPARENCY, DEFAULT_MODEL, MOST_SPEND, UNPRICED, openRouterImageModels, openRouterPicture } = require('./story/pictures');
+const { STYLES, DEFAULT_MODEL, MOST_SPEND, UNPRICED, openRouterImageModels, openRouterPicture } = require('./story/pictures');
+const { locate: locateParts, choose: choosePicture } = require('./story/look');
+const { createStock, register } = require('./story/openverse');
 const { captureHunkTarget, captureSelectionTarget, captureFeatureTarget, createLedger, isWithinRoot, canonicalRoot } = require('./walkthrough/evidence');
 
 const SCHEME = 'agent-review';
 const PIN_ICON = '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M8 10 V15" stroke="#8a6a00" stroke-width="1.6"/><path d="M5.5 1.5 H10.5 L9.8 6 L12.5 9.5 H3.5 L6.2 6 Z" fill="#ffc400" stroke="#8a6a00"/></svg>';
 const VOICE_KEY = 'agentReview.voice.openRouterKey';
+const SEARCH_KEY = 'agentReview.openverse.key'; // { id, secret } as one secret
+const PICTURES_CONSENT = 'agentReview.picturesConsent.v2'; // a new number when what is sent changes, so the reader is asked again
+const UNPRICED_LOOK = .01; // dollars, for a locate or a choice that failed and so named no price
+const NOT_ASKED = new Error('not asked'); // stops a choice without counting as a failure, or being remembered as "nothing fits"
+const spend = (story, cost) => { story.spent = (story.spent || 0) + cost; }; // added after the wait: diagrams and objects are made side by side
 const VOICE_SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 const STORY_CONTEXT_LINES = 60;
 const STORY_RESULT_BYTES = 20_000;
@@ -2487,6 +2494,9 @@ class Review {
       },
       images: {
         enabled: this.cfg('images.enabled', false) === true,
+        sounds: this.storySounds(),
+        hasSearchKey: !!await this.searchKey().catch(() => null),
+        searchError: this.searchError || '',
         ...this.imageSettings(),
         models: this.imageModels,
         styles: [{ id: 'auto', label: 'Let the writer choose' }, ...Object.entries(STYLES).map(([id, { label }]) => ({ id, label }))],
@@ -2535,7 +2545,7 @@ class Review {
   }
   async handleAi(msg) {
     if (!msg || typeof msg.action !== 'string') return;
-    this.aiNotice = '';
+    this.aiNotice = this.searchError = '';
     const cfg = this.explanationConfig();
     switch (msg.action) {
       case 'refresh':
@@ -2576,6 +2586,16 @@ class Review {
         return this.postAiState();
       case 'loadImageModels':
         await this.listImageModels();
+        return this.postAiState();
+      case 'setSounds':
+        await vscode.workspace.getConfiguration('agentReview').update('story.sounds', !!msg.on, vscode.ConfigurationTarget.Global);
+        return this.postAiState();
+      case 'getSearches':
+        await this.getSearches(msg.email);
+        return this.postAiState();
+      case 'removeSearchKey':
+        await this.context.secrets.delete(SEARCH_KEY);
+        this.aiNotice = 'Openverse key removed from this computer.';
         return this.postAiState();
       case 'clearVoiceKey':
         await this.context.secrets.delete(VOICE_KEY);
@@ -2844,18 +2864,24 @@ class Review {
   }
   // ---- Stories: the same question, consent and providers as an answer, told in a tab of its own ----
   openStoryTab() {
-    if (this.storyTab) { this.storyTab.fresh(); return this.storyTab.reveal(); }
-    const tab = this.storyTab = openPanel(vscode, {
-      on: m => this.onStory(m).catch(e => this.fail(e)),
-      closed: () => { if (this.storyTab === tab) this.storyTab = null; },
-    });
+    if (this.storyTab) { this.storyTab.fresh(); this.storyTab.reveal(); }
+    else {
+      const tab = this.storyTab = openPanel(vscode, {
+        on: m => this.onStory(m).catch(e => this.fail(e)),
+        closed: () => { if (this.storyTab === tab) this.storyTab = null; },
+      });
+    }
+    this.sendSounds();
   }
+  storySounds() { return this.cfg('story.sounds', true) !== false; }
+  sendSounds() { this.storyTab?.send({ type: 'sounds', on: this.storySounds() }); }
   newStory(question, id) {
     this.endStory();
     // Each page is its own call, made with the provider that wrote the script, if it is still switched on.
     const ask = ({ question: q = question, instructions, validate, data, signal, timeoutMs }) => explain(vscode, this.context, pinFirst(this.explanationConfig(), story.provider), { mode: 'feature', question: q, evidence: [] }, signal, true, { deep: true, timeoutMs, round: { instructions, validate, data } });
     const paint = (art, signal) => this.paintPicture(story, art, signal);
-    const story = this.story = createStory({ question, ask, paint, send: m => { if (this.story === story) this.storyTab?.send(m); }, log: m => this.log(m), changed: () => {
+    const stock = (want, signal) => this.findObject(story, want, signal);
+    const story = this.story = createStory({ question, ask, paint, stock, send: m => { if (this.story === story) this.storyTab?.send(m); }, log: m => this.log(m), changed: () => {
       clearTimeout(story.saving);
       if (story.script) story.saving = setTimeout(() => this.saveStory(story).catch(e => this.log(e)), 500);
     } });
@@ -2879,7 +2905,7 @@ class Review {
   saveStory(story) {
     if (!story.script || story.dropped) return Promise.resolve();
     const { id, question, provider, providerId, reads, resultNames, notRead, made = story.made = Date.now() } = story;
-    const copy = story.snapshot(), painted = story.painted(), about = { title: story.script.title, question, made, provider, providerId, label: story.label, reads, resultNames, notRead };
+    const copy = story.snapshot(), painted = story.painted(), about = { title: story.script.title, question, made, provider, providerId, label: story.label, reads, resultNames, notRead, spent: story.spent, dearest: story.dearest };
     const write = (this.storyWrites || Promise.resolve()).then(async () => {
       if (story.dropped) return;
       await this.shelf.save(id, about, copy, painted);
@@ -2902,7 +2928,7 @@ class Review {
     this.closeStory();
     const story = this.newStory(about.question, id);
     story.restore(kept, painted);
-    Object.assign(story, { made: about.made, provider: about.provider, providerId: about.providerId, label: about.label, reads: about.reads, resultNames: about.resultNames, notRead: about.notRead });
+    Object.assign(story, { made: about.made, provider: about.provider, providerId: about.providerId, label: about.label, reads: about.reads, resultNames: about.resultNames, notRead: about.notRead, spent: about.spent, dearest: about.dearest });
     await this.tellStory({ provider: about.label, providerId: about.providerId });
     for (const pin of story.pins) await this.placePin(story, pin);
   }
@@ -3027,9 +3053,11 @@ class Review {
     const notRead = (results?.skipped || []).map(s => `${s.name}: ${s.why}`);
     if (results && !results.datasets.length && !draft.request.evidence.length && draft.scope !== 'project') return { status: 'error', message: `None of the results could be read. ${notRead.slice(0, 3).join('. ')}` };
     const data = results ? { results: profileFor(results, STORY_RESULT_BYTES), ...(notRead.length ? { resultsNotRead: notRead.slice(0, 12) } : {}) } : {};
+    // Pictures switched on before this consent: asked once, before anything that depends on it.
+    if (cfg.chain?.length && this.cfg('images.enabled', false) === true && !this.picturesAllowed() && await this.voiceKey()) await this.allowPictures();
     const options = await this.imageOptions();
     if (ac.signal.aborted) return null;
-    const pictures = options && { most: options.most, style: options.style, transparency: options.transparency }; // never the key
+    const pictures = options && { most: options.most, style: options.style }; // never the key
     const res = await story.begin({
       pictures,
       write: (signal, onText) => {
@@ -3091,7 +3119,7 @@ class Review {
     switch (m?.type) {
       case 'at': return story?.at(m.scene, m.beat);
       case 'ask': return story?.ask({ question: text(m.question), circled: m.circled && { words: text(m.circled.words), place: ['x', 'y', 'w', 'h'].map(k => Math.round(m.circled[k])) }, scene: m.scene, beat: m.beat });
-      case 'again': return story?.script && story.show();
+      case 'again': this.sendSounds(); return story?.script && story.show(); // the page is empty again
       case 'cancel': return this.genAbort && this.handleWalkthrough({ action: 'cancel' });
       case 'cancelAsk': return story?.cancelAsk();
       case 'broke': return story?.broke(m.scene, text(m.error), m.drawn === true);
@@ -3493,17 +3521,17 @@ class Review {
   // ---- Pictures in stories: an image model reached with the voice's key ----
   // Settings files can hold anything.
   imageSettings() {
-    const model = this.cfg('images.model', DEFAULT_MODEL), style = this.cfg('images.style', 'auto'), transparency = this.cfg('images.transparency', 'auto'), most = Number(this.cfg('images.perStory', 3));
+    const model = this.cfg('images.model', DEFAULT_MODEL), style = this.cfg('images.style', 'auto'), most = Number(this.cfg('images.perStory', 3));
     return {
       model: (typeof model === 'string' && model.trim()) || DEFAULT_MODEL,
       style: Object.hasOwn(STYLES, style) ? style : 'auto',
-      transparency: TRANSPARENCY.includes(transparency) ? transparency : 'auto',
       perStory: Number.isFinite(most) ? Math.min(8, Math.max(1, Math.round(most))) : 3,
     };
   }
-  // null when stories get no pictures.
+  picturesAllowed() { return this.context.globalState?.get(PICTURES_CONSENT) === true; }
+  // null when stories get no pictures. Everything that asks OpenRouter or Openverse for one reads this first.
   async imageOptions() {
-    const apiKey = this.cfg('images.enabled', false) === true && await this.voiceKey();
+    const apiKey = this.cfg('images.enabled', false) === true && this.picturesAllowed() && await this.voiceKey();
     if (!apiKey) return null;
     const { perStory, ...settings } = this.imageSettings();
     return { apiKey, ...settings, most: perStory };
@@ -3512,6 +3540,12 @@ class Review {
     if (!this.imageModels?.length) this.imageModels = await openRouterImageModels().catch(err => { this.log(`Picture models: ${err.message}`); return []; });
     return this.imageModels;
   }
+  // A message for the story tab. The tab shows no notices until the story has begun, so the status bar says it too.
+  storyNotice(story, text) {
+    if (this.story !== story) return;
+    this.storyTab?.send({ type: 'notice', text });
+    vscode.window.setStatusBarMessage(`Vetted: ${text}`, 8000);
+  }
   // A picture that cannot be made never stops a story. After two failures in a row no more are asked for.
   async paintPicture(story, art, signal) {
     if (story.unpainted >= 2 || !await this.imageOptions()) return null;
@@ -3519,26 +3553,106 @@ class Review {
     if (spent + dearest > MOST_SPEND) { this.log(`Picture: not asked for, this story's pictures cost $${spent.toFixed(2)} already`); return null; }
     const models = await this.listImageModels(), options = await this.imageOptions(); // read last: they may have been switched off meanwhile
     if (!options) return null;
+    // Counted before it is sent: a story closed while it is painted is saved with it, and it is paid for all the same.
+    const held = dearest || UNPRICED;
+    spend(story, held);
+    let picture;
     try {
-      const picture = await openRouterPicture(art, { ...options, models }, signal);
-      const cost = picture.cost ?? UNPRICED;
-      Object.assign(story, { unpainted: 0, spent: spent + cost, dearest: Math.max(dearest, cost) });
-      return picture;
+      picture = await openRouterPicture(art, { ...options, models }, signal);
     } catch (err) {
       if (signal.aborted) throw err;
+      if ('final' in err) spend(story, -held); // refused, so nothing was painted
+      else if (err.cost !== undefined) spend(story, err.cost - held);
       this.log(`Picture: ${err.message}`);
       story.unpainted = err.final ? 2 : (story.unpainted || 0) + 1;
       if (!story.pictureNotice && this.story === story) {
         story.pictureNotice = true;
-        const text = `${err.message}. Drawing by hand instead.`;
-        this.storyTab?.send({ type: 'notice', text });
-        vscode.window.setStatusBarMessage(`Vetted: ${text}`, 8000); // the tab shows no notices until the story has begun
+        this.storyNotice(story, `${err.message}. Drawing by hand instead.`);
+      }
+      return null;
+    }
+    const cost = picture.cost ?? UNPRICED;
+    Object.assign(story, { unpainted: 0, dearest: Math.max(story.dearest || 0, cost) });
+    spend(story, cost - held);
+    await this.locateDiagram(story, picture, art, signal);
+    return picture;
+  }
+  // Puts the boxes of the parts on the picture. Without them it is still shown, and the pen marks only the whole.
+  async locateDiagram(story, picture, art, signal) {
+    const options = await this.imageOptions();
+    if (!options || story.spent >= MOST_SPEND) return;
+    try {
+      const { boxes, cost } = await locateParts(picture, art, options.apiKey, signal);
+      spend(story, cost);
+      picture.boxes = boxes;
+    } catch (err) {
+      if (signal.aborted) throw err;
+      spend(story, err.cost ?? UNPRICED_LOOK);
+      this.log(`Picture parts: ${err.message}`);
+    }
+  }
+  // One stock per window, shared by all stories and projects.
+  get stock() { return this.openverse ||= createStock(path.join(this.context.globalStorageUri.fsPath, 'stock'), () => this.searchKey()); }
+  async searchKey() {
+    const kept = await this.context.secrets?.get(SEARCH_KEY);
+    return kept ? JSON.parse(kept) : null;
+  }
+  // An ordinary object from Openverse. Its failures are counted apart from those of diagrams.
+  async findObject(story, want, signal) {
+    if (!await this.imageOptions()) return null;
+    // Only a new choice costs anything, so a saved picture is shown also past the limit.
+    const choose = async (pictures, wanted, signal) => {
+      const options = await this.imageOptions();
+      if (!options || story.spent >= MOST_SPEND) throw NOT_ASKED;
+      const { pick, cost } = await choosePicture(pictures, wanted, options.apiKey, signal).catch(err => { spend(story, err.cost ?? UNPRICED_LOOK); throw err; });
+      spend(story, cost);
+      return pick;
+    };
+    try {
+      const picture = await this.stock.find(want, choose, signal, async () => { if (story.unfound >= 2 || !await this.imageOptions()) throw NOT_ASKED; }); // after giving up, saved ones are still shown
+      if (!(story.unfound >= 2)) story.unfound = 0;
+      return picture;
+    } catch (err) {
+      if (signal.aborted) throw err;
+      if (err === NOT_ASKED) return null;
+      this.log(`Object "${want.name}": ${err.message}`);
+      story.unfound = err.limit || err.final ? 2 : (story.unfound || 0) + 1;
+      if (err.limit) {
+        const more = await this.searchKey().catch(() => null)
+          ? 'If you used Get more searches in the AI tab, click the link in the email from Openverse.'
+          : 'You can use Get more searches under Story pictures in the AI tab.';
+        this.storyNotice(story, `Openverse has no more searches for now, so the rest is drawn by hand. ${more}`);
       }
       return null;
     }
   }
+  // Says yes or no to what pictures send. No switches them off.
   async allowPictures() {
-    return await vscode.window.showWarningMessage('With pictures on, a story may send OpenRouter a brief for a picture to paint: what it shows, what it explains, the title and art direction of the story, and the title and narration of its page. The AI that writes the story words all of it from your code, result files and question. Known secrets are removed first. Each picture costs credits: a few cents with most models, more with the strongest. A story stops asking for pictures when the next one could take them past 50 cents.', { modal: true }, 'Use pictures') === 'Use pictures';
+    const yes = await vscode.window.showWarningMessage('Use pictures in stories?', { modal: true, detail: `A story can then paint diagrams of your project and find pictures of everyday things.
+
+OpenRouter gets: a brief for each diagram, with real names from your code, the title and art direction of the story, and the title and narration of its page; the painted diagram, to find its parts; and a few candidate pictures with what they should show, to choose from.
+
+Openverse gets: a few search words chosen by the AI.
+
+The AI writes these from your code, result files and question. Known secrets are removed first. OpenRouter charges credits for all of this. One story stops asking at about 50 cents.` }, 'Use pictures') === 'Use pictures';
+    if (yes) await this.context.globalState?.update(PICTURES_CONSENT, true);
+    else if (this.cfg('images.enabled', false) === true) await vscode.workspace.getConfiguration('agentReview').update('images.enabled', undefined, vscode.ConfigurationTarget.Global);
+    return yes;
+  }
+  // Openverse has no sign-up page: the email is sent there, and a link comes back by mail. Neither it nor the key is shown or logged.
+  async getSearches(typed) {
+    const email = typeof typed === 'string' ? typed.trim() : '';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { this.searchError = 'Enter an email address.'; return; }
+    if (this.registering) return; // pressed twice
+    this.registering = true;
+    const key = await register(email).catch(err => {
+      this.log(`Openverse registration failed${err.status ? ` (HTTP ${err.status})` : ''}`);
+      this.searchError = err.status === 400 ? 'Openverse did not accept that. Check the email address, or try again later.' : 'Openverse could not be reached. Try again later.';
+    });
+    this.registering = false;
+    if (!key) return;
+    await this.context.secrets.store(SEARCH_KEY, JSON.stringify(key));
+    this.aiNotice = 'Openverse sent you an email. Click the link in it to get more searches.';
   }
   // Settings from the pictures card of the AI tab.
   async saveImages(msg) {
@@ -3546,7 +3660,8 @@ class Review {
     const on = !!msg.enabled, key = text(msg.apiKey);
     if (on) {
       if (!key && !await this.voiceKey()) { this.aiNotice = 'Enter an OpenRouter API key first.'; return; }
-      if (this.cfg('images.enabled', false) !== true && !await this.allowPictures()) { this.aiNotice = 'Picture settings not changed.'; return; }
+      const was = this.cfg('images.enabled', false) === true;
+      if ((!was || !this.picturesAllowed()) && !await this.allowPictures()) { this.aiNotice = was ? 'Pictures are switched off.' : 'Picture settings not changed.'; return; }
     }
     if (key) await this.context.secrets.store(VOICE_KEY, key);
     const conf = vscode.workspace.getConfiguration('agentReview');
@@ -3554,7 +3669,6 @@ class Review {
       ['enabled', on, true, false],
       ['model', text(msg.model) || undefined, true],
       ['style', msg.style, msg.style === 'auto' || Object.hasOwn(STYLES, msg.style), 'auto'],
-      ['transparency', msg.transparency, TRANSPARENCY.includes(msg.transparency), 'auto'],
       ['perStory', msg.perStory, Number.isInteger(msg.perStory) && msg.perStory >= 1 && msg.perStory <= 8, 3],
     ]) {
       if (allowed && this.cfg(`images.${name}`, fallback) !== value) await conf.update(`images.${name}`, value, vscode.ConfigurationTarget.Global);
@@ -4016,7 +4130,7 @@ async function activate(context) {
       await r.refresh();
     })),
     ...(typeof w.onDidChangeConfiguration === 'function'
-      ? [w.onDidChangeConfiguration(safe(async e => { if (e.affectsConfiguration('agentReview')) { if (e.affectsConfiguration('agentReview.fontSize') && typeof r.sidebar.postFontSize === 'function') { r.sidebar.postFontSize(r.fontSize()); await r.postAiState(); } if (!r.cfg('explain.automatic', true)) r.cancelExplanation(); if (e.affectsConfiguration('agentReview.voice')) { if (!r.cfg('voice.enabled', false)) r.voice.stop(); if (e.affectsConfiguration('agentReview.voice.speed')) r.voiceSpeedChanged(); await r.storyVoice(); await r.postAiState(); } if (e.affectsConfiguration('agentReview.images')) await r.postAiState(); if (!['fontSize', 'explain.automatic', 'voice', 'images'].some(k => e.affectsConfiguration(`agentReview.${k}`))) r.envChanged({ kind: 'config' }); await r.syncWorkspaceFolders(); await r.decorateAll(); } }))]
+      ? [w.onDidChangeConfiguration(safe(async e => { if (e.affectsConfiguration('agentReview')) { if (e.affectsConfiguration('agentReview.fontSize') && typeof r.sidebar.postFontSize === 'function') { r.sidebar.postFontSize(r.fontSize()); await r.postAiState(); } if (!r.cfg('explain.automatic', true)) r.cancelExplanation(); if (e.affectsConfiguration('agentReview.voice')) { if (!r.cfg('voice.enabled', false)) r.voice.stop(); if (e.affectsConfiguration('agentReview.voice.speed')) r.voiceSpeedChanged(); await r.storyVoice(); await r.postAiState(); } if (e.affectsConfiguration('agentReview.story.sounds')) r.sendSounds(); if (e.affectsConfiguration('agentReview.images') || e.affectsConfiguration('agentReview.story')) await r.postAiState(); if (!['fontSize', 'explain.automatic', 'voice', 'images', 'story'].some(k => e.affectsConfiguration(`agentReview.${k}`))) r.envChanged({ kind: 'config' }); await r.syncWorkspaceFolders(); await r.decorateAll(); } }))]
       : []),
     { dispose: () => { r.voice.stop(); r.closeStory(); r.closeReading(); r.cancelExplanation(); r.genAbort?.abort(); clearTimeout(r.announceTimer); clearTimeout(r.writeTimer); clearTimeout(r.focusTimer); if (r.player) r.player.dispose(); if (r.runtime) { r.activeTour = null; r.runtime.dispose(); } for (const k of [...r.folders.keys()]) r.removeFolder(k); } },
   );
