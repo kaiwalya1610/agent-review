@@ -86,6 +86,17 @@ async function listFiles(sources) {
   return files.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
+// Where the secret files are, ignored ones too, for a tool that has to be told each by name. Only the names are looked at.
+async function secretPaths(sources) {
+  const found = [];
+  for (const { root, git, find } of sources) {
+    const lists = git ? await Promise.all([['-c'], ['-o', '--exclude-standard'], ['-o', '-i', '--exclude-standard', '--directory']].map(how => git(['ls-files', '-z', ...how]))) : [];
+    const rels = lists.some(l => typeof l === 'string') ? lists.flatMap(l => String(l || '').split('\0')) : find ? await find() : [];
+    found.push(...rels.filter(rel => SECRET_FILE.test(rel)).map(rel => path.join(canonicalRoot(root), rel)));
+  }
+  return [...new Set(found)].slice(0, 500);
+}
+
 // The source files the local search looks through, with their text. Hidden folders belong to tools (.claude, .cursor and the like), not to the project's code.
 const SOURCE = new Set('js ts tsx jsx mjs cjs py go rs java kt rb c cpp h'.split(' '));
 async function sourceTexts(sources) {
@@ -245,6 +256,21 @@ function pinFirst(cfg, pin) {
 
 const NOT_FOUND = { status: 'local', message: 'Could not find files for that question. Try naming a file, a function or a feature.' };
 
+// Reads the picked files, keeps the real lines in the ledger and puts redacted copies in the draft's request.
+async function readInto(draft, files, used, picks) {
+  const { ledger } = draft, { reads, skipped } = await readPicks(picks, files, used), sentText = new Map();
+  for (const r of reads) {
+    const { id } = ledger.issue({
+      id: `p${used.issued = (used.issued || 0) + 1}`, kind: 'source', root: r.entry.root, rootAlias: r.entry.alias, rel: r.entry.rel, label: r.entry.id,
+      side: 'new', startLine: r.startLine, endLine: r.endLine, text: r.text,
+    });
+    sentText.set(id, r.sentText);
+  }
+  const sent = ledger.toPublic().filter(e => sentText.has(e.id)).map(e => ({ ...e, text: sentText.get(e.id) }));
+  draft.request = { ...draft.request, evidence: [...draft.request.evidence, ...sent] };
+  return { count: reads.length, skipped };
+}
+
 // Up to three rounds, each one call, or two over HTTP when the first reply cannot be used: pick files from the map, then answer, or ask once more and answer.
 // ask({ request, round, pin, timeoutMs }) makes one call and returns what explain() returns; null means a newer question or a cancel took over.
 // writer says what is written. While again is true its reply may also be { read }, to get more files first. data goes along with every call, and onText hears the writing as it comes.
@@ -252,30 +278,18 @@ const WALKTHROUGH = { instructions: projectAnswer, reply: again => (again ? read
 async function askProject({ draft, sources, ask, current, progress, writer = WALKTHROUGH }) {
   const { ledger } = draft, question = draft.request.question, previous = draft.request.previous, used = usedBy(ledger, draft.request.evidence), notRead = [];
   used.bytes += bytesOf(JSON.stringify(writer.data)) + (previous ? bytesOf(JSON.stringify(previous)) : 0);
-  let n = 0;
   progress('Looking at the file list');
   const files = await listFiles(sources);
   if (!current()) return null;
   const query = previous ? `${question} ${previous.question}` : question;
   const map = projectMap(files, query, writer.mapBytes).text;
 
-  // Reads what was asked for, keeps the real lines in the ledger and puts redacted copies in the request.
   async function fetch(picks) {
     const known = new Set(files.map(f => f.id)), count = new Set(picks.map(p => p?.file).filter(f => known.has(f))).size;
     if (count) progress(`Reading ${count} file${count === 1 ? '' : 's'}`);
-    const { reads, skipped } = await readPicks(picks, files, used);
-    notRead.push(...skipped);
-    const sentText = new Map();
-    for (const r of reads) {
-      const { id } = ledger.issue({
-        id: `p${++n}`, kind: 'source', root: r.entry.root, rootAlias: r.entry.alias, rel: r.entry.rel, label: r.entry.id,
-        side: 'new', startLine: r.startLine, endLine: r.endLine, text: r.text,
-      });
-      sentText.set(id, r.sentText);
-    }
-    const sent = ledger.toPublic().filter(e => sentText.has(e.id)).map(e => ({ ...e, text: sentText.get(e.id) }));
-    draft.request = { ...draft.request, evidence: [...draft.request.evidence, ...sent] };
-    return reads.length;
+    const got = await readInto(draft, files, used, picks);
+    notRead.push(...got.skipped);
+    return got.count;
   }
   const round = (instructions, validate, pin, timeoutMs, onText) => ask({
     request: draft.request, pin, timeoutMs,
@@ -300,4 +314,4 @@ async function askProject({ draft, sources, ask, current, progress, writer = WAL
   return answer.status === 'ready' ? { ...answer, reads: filesRead(ledger, draft.request.evidence) } : answer;
 }
 
-module.exports = { MAP_BYTES, LIMITS, SKIP_DIRS, listFiles, sourceTexts, readLines, projectMap, readPicks, newUsed, filesRead, pinFirst, askProject };
+module.exports = { MAP_BYTES, LIMITS, SKIP_DIRS, listFiles, secretPaths, sourceTexts, readLines, projectMap, readPicks, newUsed, usedBy, readInto, filesRead, pinFirst, askProject };

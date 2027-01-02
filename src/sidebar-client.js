@@ -4,7 +4,7 @@
 function client() {
   const api = acquireVsCodeApi(), root = document.getElementById('root');
   const kept = (api.getState && api.getState()) || {};
-  const ui = { query: '', filter: 'all', view: kept.view || 'timeline', expanded: new Set(), collapsedSecs: new Set(), showKeys: false, kbdIndex: -1, resume: 0, last: null, overviewOpen: kept.overviewOpen === true, showAll: kept.showAll === true, dry: null, rematch: null, idFilter: null, showCard: false, announced: '', step: '', acted: '', holdUntil: 0, exp: new Map(), reveal: false, redrawing: false, amount: null, revealNode: null, open: new Set(), pane: 'inbox', mounted: false, wt: null, wtSessionId: '', wtRevision: -1, viewInstanceId: null, draftSeq: 0, askDraft: '', numDraft: '', askHint: '', sending: null, wtRows: [], scope: kept.scope === 'project' ? 'project' : 'files', format: kept.format === 'tour' ? 'tour' : 'story', aiAsked: false, lastSel: null, scrollByPane: { inbox: 0, explore: 0, insights: 0, ai: 0 },
+  const ui = { query: '', filter: 'all', view: kept.view || 'timeline', expanded: new Set(), collapsedSecs: new Set(), showKeys: false, kbdIndex: -1, resume: 0, last: null, overviewOpen: kept.overviewOpen === true, showAll: kept.showAll === true, dry: null, rematch: null, idFilter: null, showCard: false, announced: '', step: '', acted: '', holdUntil: 0, exp: new Map(), reveal: false, redrawing: false, amount: null, revealNode: null, open: new Set(), pane: 'inbox', mounted: false, wt: null, wtSessionId: '', wtRevision: -1, viewInstanceId: null, draftSeq: 0, askDraft: '', numDraft: '', askHint: '', sending: null, wtRows: [], scope: kept.scope === 'project' ? 'project' : 'files', format: kept.format === 'tour' ? 'tour' : 'story', research: kept.research === true, aiAsked: false, lastSel: null, scrollByPane: { inbox: 0, explore: 0, insights: 0, ai: 0 },
     sort: kept.sort || { key: 'risk', dir: -1 }, cols: new Set(kept.cols || ['lines', 'risk']), colsPinned: new Set(), narrowTable: false, picked: new Set(), page: 0, charts: {}, map: null, entered: '', unfolded: new Set(), briefPlay: null, ai: null, aiDrafts: {}, fontSize: 14 };
   const applyFontSize = value => {
     const num = Number(value);
@@ -14,7 +14,7 @@ function client() {
     if (document.body?.style?.setProperty) document.body.style.setProperty('--fs', `${px}px`);
   };
   // The page is thrown away whenever the sidebar is hidden; how the reader likes the list is not.
-  const keep = () => { if (api.setState) api.setState({ view: ui.view, overviewOpen: ui.overviewOpen, showAll: ui.showAll, sort: ui.sort, cols: [...ui.cols], scope: ui.scope, format: ui.format }); };
+  const keep = () => { if (api.setState) api.setState({ view: ui.view, overviewOpen: ui.overviewOpen, showAll: ui.showAll, sort: ui.sort, cols: [...ui.cols], scope: ui.scope, format: ui.format, research: ui.research }); };
   let shellEl = null, inboxEl = null, exploreEl = null, insightsEl = null, aiEl = null, tabInbox = null, tabExplore = null, tabInsights = null, tabAi = null, tipEl = null;
   let askInput = null, numInput = null;
   const saveScroll = () => { if (typeof window.scrollY === 'number') ui.scrollByPane[ui.pane] = window.scrollY; };
@@ -22,10 +22,14 @@ function client() {
     if (action === 'cancel' || action === 'end' || (action === 'resumeReview' && extra?.end)) ui.sending = null;
     api.postMessage({ type: 'walkthrough', action, sessionId: ui.wtSessionId || undefined, revision: ui.wtRevision >= 0 ? ui.wtRevision : undefined, viewInstanceId: ui.viewInstanceId || undefined, ...(extra || {}) });
   };
+  // A story may be researched first by a coding agent. Not when only other providers are switched on; with none on yet, one will be offered.
+  const agentLabel = () => ui.ai?.providers?.find(p => p.kind === 'cli' && ui.ai.chain?.includes(p.id))?.label || '';
+  const noAgent = () => !!ui.ai?.chain?.length && !agentLabel();
+  const researching = () => ui.format === 'story' && ui.research && !noAgent();
   // Every question asked in the Ask pane names its scope and form; the page only ever sends the values the host accepts.
   const postAsk = extra => {
-    const msg = { ...extra, ...(ui.format === 'story' ? { format: 'story' } : {}), ...(ui.scope === 'project' ? { scope: 'project' } : {}) };
-    const key = JSON.stringify([String(msg.question || '').trim(), msg.format || '', msg.scope || '', msg.mode || '', msg.cid || '']);
+    const msg = { ...extra, ...(ui.format === 'story' ? { format: 'story' } : {}), ...(researching() ? { research: true } : {}), ...(ui.scope === 'project' ? { scope: 'project' } : {}) };
+    const key = JSON.stringify([String(msg.question || '').trim(), msg.format || '', msg.research || '', msg.scope || '', msg.mode || '', msg.cid || '']);
     if (ui.sending === key) return;
     ui.sending = key;
     ui.askHint = '';
@@ -1344,7 +1348,7 @@ function client() {
     }
 
     // The provider's name is only known after the AI state has been posted once.
-    if (ui.scope === 'project' && !ui.ai && !ui.aiAsked) { ui.aiAsked = true; postAi('refresh'); }
+    if ((ui.scope === 'project' || ui.format === 'story') && !ui.ai && !ui.aiAsked) { ui.aiAsked = true; postAi('refresh'); }
     const scope = el('div', 'ex-scope'), segs = el('div', 'row');
     const choose = (name, label, options) => {
       const seg = el('div', 'seg');
@@ -1369,7 +1373,15 @@ function client() {
       scope.append(files);
       if (w?.attachments?.length) scope.append(el('div', 'small dim', 'Runs are measured and compared on this computer. A summary with a few sample rows is sent.'));
     }
-    if (ui.scope === 'project') {
+    if (ui.format === 'story') {
+      const none = noAgent();
+      const toggle = localBtn('Research first', 'line', 'wt|research', none ? 'Needs Antigravity, Codex or Claude Code. Switch one on in the AI tab.' : 'Let your coding agent explore the project and search the web before the story is written. The question can be about anything.', () => { ui.research = !ui.research; keep(); renderExplore(ui.wt); }, researching());
+      toggle.disabled = none;
+      scope.append(toggle);
+      if (none) scope.append(el('div', 'small dim', 'Research needs Antigravity, Codex or Claude Code. Switch one on in the AI tab.'));
+      else if (ui.research) scope.append(el('div', 'small dim', `${agentLabel() || 'Your coding agent'} reads this project and searches the web, then the story is told from what it found. Ask about anything, also what is not in the code. It cannot change files or open secret files. Takes several minutes and uses more of your plan.`));
+    }
+    if (ui.scope === 'project' && !researching()) {
       const to = ui.ai?.defaultLabel ? ` to ${ui.ai.defaultLabel}` : '';
       scope.append(el('div', 'small dim', `Sends your question, a list of file names and the code it picks${to}. Secret and git-ignored files are left out.`));
     }
@@ -1447,6 +1459,12 @@ function client() {
         v.pins.forEach((label, i) => list.append(localBtn(label, 'link mono', `wt|pin|${i}`, 'Read this code in the file, with what the story said about it', () => postWt('openPin', { index: i }))));
         cardBox.append(details('wt|pins', `Pinned code (${v.pins.length})`, list));
       }
+      if (v.sources?.length) {
+        const list = el('div', 'ex-reads');
+        v.sources.forEach((s, i) => list.append(localBtn(`${s.title} (${s.site})`, 'link', `wt|source|${i}`, 'Open this page in your browser', () => postWt('openWebSource', { index: i }))));
+        cardBox.append(details('wt|sources', `Web sources (${v.sources.length})`, list));
+      }
+      if (v.unresearched) cardBox.append(el('div', 'small dim', `Told without research. ${v.unresearched}`));
       if (v.resultsRead?.length) cardBox.append(details('wt|resultsRead', `Results read (${v.resultsRead.length})`, ...v.resultsRead.map(name => el('div', 'small mono', name))));
       if (v.resultsNotRead?.length) cardBox.append(details('wt|resultsNotRead', `Not read (${v.resultsNotRead.length})`, ...v.resultsNotRead.map(line => el('div', 'small', line))));
       if (v.location) {
@@ -2427,7 +2445,7 @@ function client() {
       return;
     }
     if (d?.kind === 'fontSize') { applyFontSize(d.fontSize); if (ui.ai) ui.ai.fontSize = ui.fontSize; if (ui.pane === 'ai') renderAi(); return; }
-    if (d?.kind === 'ai') { if (d.fontSize != null) applyFontSize(d.fontSize); ui.ai = d; if (ui.pane === 'ai') renderAi(); else if (ui.pane === 'explore' && ui.scope === 'project') renderExplore(ui.wt); return; }
+    if (d?.kind === 'ai') { if (d.fontSize != null) applyFontSize(d.fontSize); ui.ai = d; if (ui.pane === 'ai') renderAi(); else if (ui.pane === 'explore' && (ui.scope === 'project' || ui.format === 'story')) renderExplore(ui.wt); return; }
     if (d?.kind === 'openPane') { if (['inbox', 'explore', 'insights', 'ai'].includes(d.pane)) switchPane(d.pane); return; }
     if (d && d.kind === 'walkthrough') { applyWalkthrough(d); return; }
     if (d && d.kind === 'map') { ui.map = d; if (ui.pane === 'insights') renderInsights(); return; }

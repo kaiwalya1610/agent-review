@@ -32,7 +32,7 @@ const BRIEF = require('./briefing');
 const { findTestCommand, runTests } = require('./test-run');
 const { describeChange, countLines, validateExampleImport, copyExampleJson } = require('./walkthrough/blocks');
 const { sourceStops, matchesSource } = require('./walkthrough/stops');
-const { askProject, pinFirst, readLines, sourceTexts, SKIP_DIRS } = require('./walkthrough/project');
+const { askProject, pinFirst, readLines, sourceTexts, listFiles, readInto, usedBy, filesRead, secretPaths, SKIP_DIRS } = require('./walkthrough/project');
 const { PlaybackController } = require('./walkthrough/playback');
 const { discoverCandidates, redactText, redactSelection, buildWalkthroughRequest, buildScopePreview, generateWalkthrough, validateEndpointUrl, attachReason, MAX_EVIDENCE_LINES, MAX_EVIDENCE_BYTES, MAX_PROMPT_BYTES } = require('./walkthrough/agent');
 const { WalkthroughSession } = require('./walkthrough/session');
@@ -43,6 +43,7 @@ const { readResults, profileFor, mentionedFiles } = require('./story/data');
 const { createSpeech } = require('./story/voice');
 const { openPanel } = require('./story/panel');
 const { locate } = require('./story/pins');
+const { researcher, readResearch, readSources, toPicks, RESEARCH_MS } = require('./story/research');
 const { createShelf, ID: STORY_ID } = require('./story/saved');
 const { STYLES, DEFAULT_MODEL, MOST_SPEND, UNPRICED, openRouterImageModels, openRouterPicture } = require('./story/pictures');
 const { locate: locateParts, choose: choosePicture } = require('./story/look');
@@ -2805,7 +2806,7 @@ class Review {
   }
   async answerQuestion(draft) {
     const cfg = this.explanationConfig(), question = draft.request.question, told = draft.format === 'story', preview = this.sendablePreview(draft);
-    const view = this.wt.view = { title: question, question, cid: draft.cid, explanation: draft.scope === 'project' ? 'Looking at the file list' : 'Tracing the code…' };
+    const view = this.wt.view = { title: question, question, cid: draft.cid, explanation: draft.research ? 'Researching. This can take several minutes.' : draft.scope === 'project' ? 'Looking at the file list' : 'Tracing the code…' };
     this.wt.evidence = told ? [] : draft.ledger.all().filter(e => e.kind === 'source').map(e => ({ id: e.id, kind: e.kind, root: canonicalRoot(e.root), rel: e.rel, side: e.side || null, digest: e.digest || '', version: e.version ?? null }));
     this.wt.status = 'waiting';
     this.wt.bumpRevision();
@@ -2828,7 +2829,7 @@ class Review {
     } else if (result.status === 'offer') {
       const { label } = result.provider;
       this.wt.status = 'preview';
-      this.wt.view = { title: 'Scope preview', question, cid: draft.cid, offer: result.provider, available: result.available, explanation: `${label} can answer this. Approve once to send ${draft.scope === 'project' ? 'your question, a list of file names and the code it picks' : told ? 'the code and the lines around it' : 'the changed code'}${draft.results.length ? ', and a summary with a few sample rows of your result files' : ''}, with known secrets removed, to ${label} on this machine.`, scopePreview: preview, configured: cfg.configured };
+      this.wt.view = { title: 'Scope preview', question, cid: draft.cid, offer: result.provider, available: result.available, explanation: `${label} can answer this. Approve once to ${draft.research ? 'let it read this project and search the web for the story, and to ' : ''}send ${draft.research ? 'your question' : draft.scope === 'project' ? 'your question, a list of file names and the code it picks' : told ? 'the code and the lines around it' : 'the changed code'}${draft.results.length ? ', and a summary with a few sample rows of your result files' : ''}, with known secrets removed, to ${label} on this machine.`, scopePreview: preview, configured: cfg.configured };
     } else {
       this.wt.status = 'preview';
       this.wt.view = { title: 'Scope preview', question, cid: draft.cid, explanation: result.message, canRetry: true, scopePreview: preview, configured: cfg.configured };
@@ -2878,10 +2879,16 @@ class Review {
   newStory(question, id) {
     this.endStory();
     // Each page is its own call, made with the provider that wrote the script, if it is still switched on.
-    const ask = ({ question: q = question, instructions, validate, data, signal, timeoutMs }) => explain(vscode, this.context, pinFirst(this.explanationConfig(), story.provider), { mode: 'feature', question: q, evidence: [] }, signal, true, { deep: true, timeoutMs, round: { instructions, validate, data } });
+    const ask = async ({ question: q = question, instructions, validate, data, signal, timeoutMs, onStep }) => {
+      const cfg = pinFirst(this.explanationConfig(), story.providerId), agent = onStep && await this.agentFor(story.cwd, onStep);
+      if (onStep && !agent) return { status: 'error', message: 'no coding agent is switched on' };
+      const res = await explain(vscode, this.context, cfg, { mode: 'feature', question: q, evidence: [] }, signal, true, { deep: true, timeoutMs, round: { instructions, validate, data: { ...data, ...(agent?.folders ? { folders: agent.folders } : {}) }, agent } });
+      return agent && res.payload ? { ...res, payload: { ...res.payload, sources: readSources(res.payload.sources, agent.seen) } } : res;
+    };
     const paint = (art, signal) => this.paintPicture(story, art, signal);
     const stock = (want, signal) => this.findObject(story, want, signal);
     const story = this.story = createStory({ question, ask, paint, stock, send: m => { if (this.story === story) this.storyTab?.send(m); }, log: m => this.log(m), changed: () => {
+      this.showSources(story);
       clearTimeout(story.saving);
       if (story.script) story.saving = setTimeout(() => this.saveStory(story).catch(e => this.log(e)), 500);
     } });
@@ -2904,8 +2911,8 @@ class Review {
   // One write at a time, so an older copy never lands on a newer one.
   saveStory(story) {
     if (!story.script || story.dropped) return Promise.resolve();
-    const { id, question, provider, providerId, reads, resultNames, notRead, made = story.made = Date.now() } = story;
-    const copy = story.snapshot(), painted = story.painted(), about = { title: story.script.title, question, made, provider, providerId, label: story.label, reads, resultNames, notRead, spent: story.spent, dearest: story.dearest };
+    const { id, question, provider, providerId, reads, resultNames, notRead, unresearched, made = story.made = Date.now() } = story;
+    const copy = story.snapshot(), painted = story.painted(), about = { title: story.script.title, question, made, provider, providerId, label: story.label, reads, resultNames, notRead, unresearched, spent: story.spent, dearest: story.dearest };
     const write = (this.storyWrites || Promise.resolve()).then(async () => {
       if (story.dropped) return;
       await this.shelf.save(id, about, copy, painted);
@@ -2928,7 +2935,7 @@ class Review {
     this.closeStory();
     const story = this.newStory(about.question, id);
     story.restore(kept, painted);
-    Object.assign(story, { made: about.made, provider: about.provider, providerId: about.providerId, label: about.label, reads: about.reads, resultNames: about.resultNames, notRead: about.notRead, spent: about.spent, dearest: about.dearest });
+    Object.assign(story, { made: about.made, provider: about.provider, providerId: about.providerId, label: about.label, reads: about.reads, resultNames: about.resultNames, notRead: about.notRead, unresearched: about.unresearched, spent: about.spent, dearest: about.dearest });
     await this.tellStory({ provider: about.label, providerId: about.providerId });
     for (const pin of story.pins) await this.placePin(story, pin);
   }
@@ -3041,6 +3048,47 @@ class Review {
     this.showStory();
     this.storyTab.send({ type: 'play', scene, beat });
   }
+  // ---- Research: a coding-agent CLI at work in the project and on the web, before a story and for the questions asked in it ----
+  // What one run needs: where it works, what it may not open, who hears its steps, and the pages it really saw. Null when no agent is switched on.
+  async agentFor(at, onStep) {
+    const cfg = this.explanationConfig(), roots = [...this.folders.keys()].map(canonicalRoot);
+    if (!roots.length || !cfg.chain?.some(isCliId)) return null;
+    const cwd = roots.includes(at) ? at : roots[0], dirs = roots.filter(r => r !== cwd);
+    return { cwd, dirs, secrets: await secretPaths(this.projectSources()), onStep, seen: new Set(), ...(dirs.length ? { folders: roots } : {}) };
+  }
+  // Notes for the story, with the code they point at added to the draft; or why there are none.
+  async researchStory(story, draft, cfg, ac, data) {
+    const at = draft.ledger.all().find(e => e.kind === 'source' && e.root)?.root;
+    const step = text => { if (this.story === story && !ac.signal.aborted) this.storyTab?.send({ type: 'status', text }); };
+    const agent = await this.agentFor(at, step);
+    if (!agent) return { why: 'Research needs Antigravity, Codex or Claude Code. Switch one on in the AI tab.' };
+    story.cwd = agent.cwd;
+    step('Looking into it. Research can take several minutes.');
+    const res = await explain(vscode, this.context, cfg, draft.request, ac.signal, true, { deep: true, timeoutMs: RESEARCH_MS, round: {
+      instructions: researcher, validate: raw => readResearch(raw, agent.seen), data: { ...data, ...(agent.folders ? { folders: agent.folders } : {}) }, agent,
+    } });
+    if (ac.signal.aborted) return {};
+    if (res.status !== 'ready') return { why: res.message };
+    const { notes, read } = res.payload;
+    if (read.length) {
+      const files = await listFiles(this.projectSources()), used = usedBy(draft.ledger, draft.request.evidence);
+      used.bytes += Buffer.byteLength(JSON.stringify(data)) + Buffer.byteLength(JSON.stringify(draft.request.previous || ''));
+      await readInto(draft, files, used, toPicks(read, files, agent.cwd));
+    }
+    return { notes, by: res.providerId };
+  }
+  // Sources found while the story is told join the list in the sidebar.
+  showSources(story) {
+    const view = this.wt.view;
+    if (this.story !== story || !view?.story || !story.script || (view.sources?.length || 0) === story.sources.length) return;
+    view.sources = this.sourceLabels(story);
+    this.redrawAsk();
+  }
+  sourceLabels(story) { return story.sources.map(s => ({ title: s.title, site: new URL(s.url).hostname.replace(/^www\./, '') })); }
+  openWebSource(index) {
+    const s = Number.isInteger(index) && this.story?.sources[index];
+    return s && /^https?:\/\//.test(s.url) && vscode.env.openExternal(Uri.parse(s.url));
+  }
   async writeStory(draft, cfg, ac, view) {
     const { question } = draft.request, story = this.newStory(question, crypto.randomUUID());
     ac.signal.addEventListener('abort', () => {
@@ -3048,19 +3096,32 @@ class Review {
       story.end();
     });
     if (cfg.chain?.length) this.openStoryTab(); // with no provider switched on yet, the answer to this is a request to approve one
-    this.storyTab?.send({ type: 'status', question, text: draft.results.length ? 'Reading your results' : 'Reading the code' });
+    this.storyTab?.send({ type: 'status', question, text: draft.results.length ? 'Reading your results' : draft.research ? 'Getting ready to research' : 'Reading the code' });
     const results = draft.results.length ? await readResults(draft.results) : null;
     const notRead = (results?.skipped || []).map(s => `${s.name}: ${s.why}`);
-    if (results && !results.datasets.length && !draft.request.evidence.length && draft.scope !== 'project') return { status: 'error', message: `None of the results could be read. ${notRead.slice(0, 3).join('. ')}` };
+    if (results && !results.datasets.length && !draft.request.evidence.length && draft.scope !== 'project' && !draft.research) return { status: 'error', message: `None of the results could be read. ${notRead.slice(0, 3).join('. ')}` };
     const data = results ? { results: profileFor(results, STORY_RESULT_BYTES), ...(notRead.length ? { resultsNotRead: notRead.slice(0, 12) } : {}) } : {};
     // Pictures switched on before this consent: asked once, before anything that depends on it.
     if (cfg.chain?.length && this.cfg('images.enabled', false) === true && !this.picturesAllowed() && await this.voiceKey()) await this.allowPictures();
     const options = await this.imageOptions();
     if (ac.signal.aborted) return null;
     const pictures = options && { most: options.most, style: options.style }; // never the key
+    let notes = null, unresearched = '';
     const res = await story.begin({
       pictures,
-      write: (signal, onText) => {
+      write: async (signal, onText) => {
+        // With no provider approved yet the call below makes the offer, and the research comes after the answer to that.
+        if (draft.research && cfg.chain?.length) {
+          const found = await this.researchStory(story, draft, cfg, ac, data);
+          if (ac.signal.aborted) return null;
+          ({ notes = null, why: unresearched = '' } = found);
+          if (notes) {
+            this.storyTab?.send({ type: 'status', text: 'The research is done. Working out how to tell it.' });
+            return explain(vscode, this.context, pinFirst(cfg, found.by), draft.request, signal, true, { deep: true, timeoutMs: 300_000, round: { instructions: writer(false, pictures, true), validate: raw => readScript(raw, pictures), data: { ...data, research: notes }, onText, repair: true } });
+          }
+          this.log(`Story research: ${unresearched}`);
+          if (draft.scope !== 'project' && !draft.request.evidence.length && !results?.datasets.length) return { status: 'error', message: unresearched };
+        }
         if (draft.scope === 'project') return this.askProjectScope(draft, cfg, ac, view, { onText, instructions: again => writer(again, pictures), reply: again => raw => (again ? readScriptOrRequest : readScript)(raw, pictures), data, mapBytes: STORY_MAP_BYTES, timeoutMs: 300_000, progress: 'Working out how to tell it. This can take a minute.' });
         this.storyTab?.send({ type: 'status', text: 'Working out how to tell it. This can take a minute.' });
         return explain(vscode, this.context, cfg, draft.request, signal, true, { deep: true, timeoutMs: 300_000, round: { instructions: writer(false, pictures), validate: raw => readScript(raw, pictures), data, onText, repair: true } });
@@ -3068,16 +3129,16 @@ class Review {
       // Only code that was really sent, already redacted from its full file.
       material: () => {
         const sent = new Map(draft.request.evidence.map(e => [e.id, e]));
-        return { results, evidence: draft.ledger.all().filter(e => e.kind === 'source' && sent.has(e.id)).map(e => ({ ...e, text: sent.get(e.id).text, endLine: sent.get(e.id).endLine })) };
+        return { results, research: notes, evidence: draft.ledger.all().filter(e => e.kind === 'source' && sent.has(e.id)).map(e => ({ ...e, text: sent.get(e.id).text, endLine: sent.get(e.id).endLine })) };
       },
     });
-    if (res?.status === 'ready') Object.assign(story, { provider: res.providerId, providerId: res.providerId, label: res.provider, reads: res.reads, opened: !!cfg.chain?.length, resultNames: results?.datasets.map(d => d.name), notRead });
+    if (res?.status === 'ready') Object.assign(story, { provider: res.providerId, providerId: res.providerId, label: res.provider, reads: res.reads || (notes ? filesRead(draft.ledger, draft.request.evidence) : undefined), opened: !!cfg.chain?.length, resultNames: results?.datasets.map(d => d.name), notRead, unresearched });
     return res;
   }
   async tellStory({ provider, providerId, fallbackFrom }) {
     const story = this.story, { title, ideas } = story.script;
     this.wt.status = 'ready';
-    this.wt.view = { title, question: story.question, story: true, pins: this.pinLabels(), provider, providerId, fallbackFrom, cid: this.draftRequest?.cid, explanation: 'The story is told in its own tab. Stop it anywhere, circle something, and ask. It is saved, so you can open it again later.', followUps: ideas, filesRead: story.reads?.map(r => r.label), resultsRead: story.resultNames, resultsNotRead: story.notRead };
+    this.wt.view = { title, question: story.question, story: true, pins: this.pinLabels(), provider, providerId, fallbackFrom, cid: this.draftRequest?.cid, explanation: 'The story is told in its own tab. Stop it anywhere, circle something, and ask. It is saved, so you can open it again later.', followUps: ideas, filesRead: story.reads?.map(r => r.label), resultsRead: story.resultNames, resultsNotRead: story.notRead, sources: this.sourceLabels(story), unresearched: story.unresearched || undefined };
     this.wt.bumpRevision();
     this.sidebar.postWalkthrough(this.wt.project());
     await this.storyVoice();
@@ -3205,6 +3266,7 @@ class Review {
     this.genAbort?.abort();
     this.genAbort = null;
     const told = extra.format === 'story', results = told ? [...new Set([...this.wt.attachments, ...mentionedFiles(q, [...this.folders.keys()])])] : [];
+    const research = told && extra.research === true;
     if (!told) this.closeStory(); // the next story takes over the tab instead
     const search = this.searchId = crypto.randomUUID();
     const asked = [question, previous ? { ...extra, previous } : extra];
@@ -3231,7 +3293,7 @@ class Review {
     if (extra.ask) {
       this.wt.status = 'waiting';
       this.wt.staleReason = null;
-      this.wt.view = { title: q, question: q, cid: extra.cid, explanation: extra.scope === 'project' ? 'Looking at the file list' : 'Looking for the code' };
+      this.wt.view = { title: q, question: q, cid: extra.cid, explanation: research ? 'Researching. This can take several minutes.' : extra.scope === 'project' ? 'Looking at the file list' : 'Looking for the code' };
       this.wt.bumpRevision();
       this.sidebar.postWalkthrough(this.wt.project());
     }
@@ -3242,7 +3304,7 @@ class Review {
       const e1 = ledger.issue({ id: 'e1', kind: 'source', root: curTarget.root, rel: curTarget.rel, side: curTarget.side, startLine: curTarget.startLine, endLine: curTarget.endLine, startChar: curTarget.start.character, endChar: curTarget.end.character || null, text: curTarget.selectedText });
       if (curTarget.sent) redacted.set(e1.id, curTarget.sent);
       targets.push({ targetId: curTarget.targetId, kind: 'selection', label: curTarget.label, evidenceIds: [e1.id] });
-    } else if (!extra.cid && extra.scope !== 'project') {
+    } else if (!extra.cid && extra.scope !== 'project' && !research) { // an agent finds the code itself, if the question is about code at all
       // Discover relevant files locally from workspace roots.
       const files = await sourceTexts(this.projectSources());
       let cands = discoverCandidates(q, files);
@@ -3302,8 +3364,8 @@ class Review {
       ? cfg.endpoint
       : (activeDefaultLabel(explCfg) || cfg.endpoint || null);
     const preview = buildScopePreview({ endpoint: defaultDest, model: explCfg.chain?.[0] === 'openai' ? cfg.model : (explCfg.chain?.length ? null : cfg.model || null), request: built.request, stats: built.stats });
-    this.draftRequest = { cid: extra.cid, sessionId: this.wt.sessionId, targetKey, request: built.request, stats: built.stats, ledger, preview, results, asked, ...(told ? { format: 'story' } : {}), ...(extra.scope === 'project' ? { scope: 'project' } : {}) };
-    if (extra.ask && (built.request.evidence.length || results.length || extra.scope === 'project')) return this.answerQuestion(this.draftRequest);
+    this.draftRequest = { cid: extra.cid, sessionId: this.wt.sessionId, targetKey, request: built.request, stats: built.stats, ledger, preview, results, asked, ...(told ? { format: 'story' } : {}), ...(research ? { research } : {}), ...(extra.scope === 'project' ? { scope: 'project' } : {}) };
+    if (extra.ask && (built.request.evidence.length || results.length || research || extra.scope === 'project')) return this.answerQuestion(this.draftRequest);
     this.wt.status = 'preview';
     this.wt.view = { title: 'Scope preview', cid: extra.cid, explanation: built.request.evidence.length ? undefined : 'No matching code found. Try a symbol name or select code in the editor.', scopePreview: this.sendablePreview(this.draftRequest), configured: cfg.configured };
     this.wt.bumpRevision();
@@ -3884,7 +3946,7 @@ The AI writes these from your code, result files and question. Known secrets are
         return picked && this.setCliApproval(picked, msg.cid);
       }
       case 'explore':
-        return this.prepareExplore(msg.question, { cid: msg.cid, ask: true, ...(msg.scope === 'project' ? { scope: 'project' } : {}), ...(msg.format === 'story' ? { format: 'story' } : {}) });
+        return this.prepareExplore(msg.question, { cid: msg.cid, ask: true, ...(msg.scope === 'project' ? { scope: 'project' } : {}), ...(msg.format === 'story' ? { format: 'story' } : {}), ...(msg.research === true ? { research: true } : {}) });
       case 'retry': {
         const asked = this.draftRequest?.asked || this.lastAsked;
         return asked && this.prepareExplore(asked[0], { ...asked[1], retry: true });
@@ -3901,6 +3963,8 @@ The AI writes these from your code, result files and question. Known secrets are
         return this.addResults();
       case 'removeResult':
         return this.removeResult(msg.index);
+      case 'openWebSource':
+        return this.openWebSource(msg.index);
       case 'openRead':
         return this.openRead(msg.index);
       case 'explainInDepth':

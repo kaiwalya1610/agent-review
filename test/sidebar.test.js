@@ -1040,6 +1040,36 @@ test('the Ask pane has a two-option scope control, remembered with the kept page
   assert.equal(odd.byKey('wt|scope|files').attrs['aria-pressed'], 'true');
 });
 
+test('research is offered for stories only, is remembered, travels with the question, and needs a coding agent', () => {
+  const p = page(); p.draw(state({ groups: [] })); wtDraw(p);
+  const go = () => { p.type(p.byKey('wt|ask'), `q${p.sent.length}`); p.byKey('wt|go').onclick(); return p.sent.at(-1); };
+  assert.equal(p.byKey('wt|research').attrs['aria-pressed'], 'false');
+  assert.ok(!('research' in go()));
+  p.byKey('wt|research').onclick();
+  assert.deepEqual([p.byKey('wt|research').attrs['aria-pressed'], p.win.saved.research, go().research], ['true', true, true]);
+  const ai = (chain, kind) => p.draw({ kind: 'ai', defaultLabel: 'X', chain, providers: [{ id: 'codex', label: 'Codex', kind: 'cli', enabled: true }, { id: 'openai', label: 'API', kind: 'http', enabled: true }] });
+  ai(['openai', 'codex']);
+  assert.match(p.root.textContent, /Codex reads this project and searches the web/);
+  ai(['openai']);
+  assert.equal(p.byKey('wt|research').disabled, true);
+  assert.match(p.root.textContent, /Research needs Antigravity, Codex or Claude Code/);
+  assert.ok(!('research' in go()));
+  ai([]); // none switched on yet: asking brings the offer
+  assert.equal(go().research, true);
+  p.byKey('wt|format|tour').onclick();
+  assert.equal(p.byKey('wt|research'), undefined);
+  assert.ok(!('research' in go()));
+});
+
+test('the sources of a story are listed and open by their place in the list', () => {
+  const p = page(); p.draw(state({ groups: [] }));
+  wtDraw(p, { view: { title: 'T', story: true, explanation: 'x', sources: [{ title: 'Report', site: 'esa.int' }], unresearched: 'Codex (usage limit)' } });
+  assert.match(p.root.textContent, /Web sources \(1\).*Report \(esa\.int\)/s);
+  assert.match(p.root.textContent, /Told without research\. Codex \(usage limit\)/);
+  p.byKey('wt|source|0').onclick();
+  assert.deepEqual([p.sent.at(-1).action, p.sent.at(-1).index], ['openWebSource', 0]);
+});
+
 test('the scope control keeps keyboard focus on itself when the pane is redrawn', () => {
   const p = page(); p.draw(state({ groups: [] })); wtDraw(p);
   const project = p.byKey('wt|scope|project');

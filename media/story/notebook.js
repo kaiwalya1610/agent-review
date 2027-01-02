@@ -541,7 +541,7 @@
     const cancel = el('button', '', 'Never mind');
     cancel.onclick = () => { pending = null; post({ type: 'cancelAsk' }); $('sendAsk').disabled = false; $('reply').replaceChildren(); };
     $('turn').replaceChildren();
-    $('reply').replaceChildren(el('span', 'hint', `Drawing an answer to “${question.slice(0, 90)}”. Go on reading if you like.`), cancel);
+    $('reply').replaceChildren(el('span', 'hint asked', `Drawing an answer to “${question.slice(0, 90)}”. Go on reading if you like.`), cancel);
   }
   $('ask').onsubmit = e => { e.preventDefault(); ask($('question').value); };
   $('question').onfocus = () => { clearTimeout(held); if (playing) pause(); };
@@ -642,6 +642,8 @@
       b.onclick = open;
       $('reply').replaceChildren(b);
     },
+    // What the agent is looking up for the question that is waiting.
+    looking(m) { const line = pending && $('reply').querySelector('.asked'); if (line) line.textContent = `${m.text}. Go on reading if you like.`; },
     // Stays while the reader goes on, who may be looking elsewhere when it comes.
     noAside(m) {
       pending = null; unanswered = true;

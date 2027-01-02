@@ -1,10 +1,11 @@
 'use strict';
 // One story being told: asks for the script, keeps the pages and the speech ahead of the reader ready, and answers questions.
 // The page only reports where the reader is. Everything the next steps need is made before they get there.
-const { artist, aside, illustrator, picturedAside, readFirstPage, readPage, readAside } = require('./prompts');
+const { artist, aside, illustrator, picturedAside, researchedAside, readFirstPage, readPage, readAside } = require('./prompts');
 const { pageData, profileFor, cleanResults } = require('./data');
 const { redactText } = require('../walkthrough/agent');
 const { MAX_ARG_PROMPT_BYTES } = require('../explain/cli');
+const { ASK_MS } = require('./research');
 
 // How many pages past the reader's are drawn and spoken. A page can take over three minutes to draw and well under one to
 // hear; a clip takes seconds.
@@ -46,12 +47,13 @@ function filesOf(sc) {
 }
 
 // ask({ question?, instructions, validate, data, signal, timeoutMs }) makes one AI call: { status, payload, message }.
+// With onStep the call goes to an agent that may look things up first, and onStep hears what it is doing.
 // paint(diagram, signal) has a diagram painted: a Buffer, which may carry .boxes of its located parts, or null when there is none.
 // stock(object, signal) finds the picture of an object: a Buffer carrying .shape, .shows and .source, or null.
 // send(message) goes to the page. changed() runs when there is something new to save.
 function createStory({ question, ask, send, log, changed = () => {}, paint = async () => null, stock = async () => null }) {
   const stop = new AbortController();
-  let scenes = [], script = null, written = false, shown = false, evidence = [], results = null, voice = null, speech = null, here = { scene: 'cover', beat: 0 }, asking = null, pins = [], pictures = null;
+  let scenes = [], script = null, written = false, shown = false, evidence = [], results = null, voice = null, speech = null, here = { scene: 'cover', beat: 0 }, asking = null, pins = [], pictures = null, research = null;
   const live = () => !stop.signal.aborted;
 
   // What a prompt may see of the code and results it names. The page itself gets all of their lines and rows.
@@ -187,6 +189,7 @@ function createStory({ question, ask, send, log, changed = () => {}, paint = asy
     // Secrets go before anything is drawn or saved. What a page never had cannot be shown, circled or reported by it.
     evidence = from.evidence.map(e => ({ ...e, text: redactText(e.text, true).text }));
     results = from.results && cleanResults(from.results);
+    research = from.research || null;
     const [, first] = scenes, plan = p => JSON.stringify([p.title, p.beats, p.draw, p.uses, p.art]), kept = first && plan(first) === plan(s.pages[0]);
     script = s;
     scenes = [{ id: 'cover', title: s.title, state: 'ready', beats: s.opening.map(say => ({ say })) }, ...s.pages.map(p => ({ ...p, beats: words(p.beats) }))]; // copies, so that no clip or picture lands in the saved script
@@ -217,10 +220,10 @@ function createStory({ question, ask, send, log, changed = () => {}, paint = asy
     },
     // Everything needed to tell it again without asking an AI. Pages not drawn yet are drawn when the reader gets there.
     // The bytes of the pictures are not in it: painted() has those.
-    snapshot: () => ({ script, evidence, results, pins, at: here, scenes: scenes.map((sc, i) => ({ ...sc, state: sc.state === 'ready' && (i === 0 || sc.html) ? 'ready' : undefined, failed: undefined, tries: undefined, drawn: undefined, prevHtml: undefined, picture: undefined, held: undefined, painted: sc.picture ? true : undefined, beats: words(sc.beats) })) }),
+    snapshot: () => ({ script, evidence, results, ...(research ? { research } : {}), pins, at: here, scenes: scenes.map((sc, i) => ({ ...sc, state: sc.state === 'ready' && (i === 0 || sc.html) ? 'ready' : undefined, failed: undefined, tries: undefined, drawn: undefined, prevHtml: undefined, picture: undefined, held: undefined, painted: sc.picture ? true : undefined, beats: words(sc.beats) })) }),
     painted: () => Object.fromEntries(scenes.flatMap(filesOf).map(f => [f.file, f.bytes])),
     restore(saved, kept = {}) {
-      ({ script, evidence, results, pins, scenes } = saved);
+      ({ script, evidence, results, pins, scenes, research = null } = saved);
       const lost = [];
       for (const sc of scenes) {
         if (sc.painted && kept[sc.id]) sc.picture = kept[sc.id];
@@ -303,18 +306,20 @@ function createStory({ question, ask, send, log, changed = () => {}, paint = asy
       asking?.abort();
       const mine = asking = new AbortController(), at = scenes.findIndex(s => s.id === scene), sc = scenes[at];
       if (!sc) return;
-      const shows = offer(sc), instructions = shows.length ? picturedAside : aside;
-      const data = { script: outline(), here: { page: at, title: sc.title, beat, saying: sc.beats[beat]?.say, html: sc.html?.slice(0, ASKED_PAGE_CHARS) }, ...(circled ? { circled } : {}), ...(shows.length ? { pictures: shows } : {}) };
-      const res = await ask({
-        question: q, instructions, validate: readAside, signal: AbortSignal.any([stop.signal, mine.signal]), timeoutMs: 240_000,
-        data: { ...data, ...materialForAsk(sc, instructions, { question: q, ...data }) },
-      });
-      if (!live() || mine.signal.aborted) return;
+      const shows = offer(sc), signal = AbortSignal.any([stop.signal, mine.signal]);
+      const data = { script: outline(), here: { page: at, title: sc.title, beat, saying: sc.beats[beat]?.say, html: sc.html?.slice(0, ASKED_PAGE_CHARS) }, ...(circled ? { circled } : {}), ...(shows.length ? { pictures: shows } : {}), ...(research ? { research } : {}) };
+      const call = (instructions, more) => ask({ question: q, instructions, validate: readAside, signal, data: { ...data, ...materialForAsk(sc, instructions, { question: q, ...data }) }, ...more });
+      let res = research && await call(researchedAside(true, shows.length > 0), { timeoutMs: ASK_MS, onStep: text => { if (!signal.aborted) send({ type: 'looking', text }); } });
+      if (signal.aborted) return;
+      if (res && res.status !== 'ready') log(`Story question on "${sc.title}", looking it up: ${res.message}`);
+      if (res?.status !== 'ready') res = await call(research ? researchedAside(false, shows.length > 0) : shows.length ? picturedAside : aside, { timeoutMs: 240_000 }); // from what the story knows
+      if (signal.aborted) return;
       if (res.status !== 'ready') {
         log(`Story question on "${sc.title}": ${res.message}`);
         return send({ type: 'noAside', text: res.message, question: q });
       }
-      const extra = { id: `q${scenes.length}`, draw: '', ...res.payload, back: { scene, beat } };
+      const { sources = [], ...answer } = res.payload, extra = { id: `q${scenes.length}`, draw: '', ...answer, back: { scene, beat } };
+      if (research) for (const s of sources) if (!research.sources.some(k => k.url === s.url)) research.sources.push({ ...s, id: `q${research.sources.length + 1}` });
       scenes.splice(scenes.indexOf(sc) + 1, 0, extra);
       send({ type: 'aside', scene: publicScene(extra) });
       sendPage(extra);
@@ -336,6 +341,7 @@ function createStory({ question, ask, send, log, changed = () => {}, paint = asy
       });
     },
     get pins() { return pins; },
+    get sources() { return research?.sources || []; },
     cancelAsk() { asking?.abort(); },
     source: ref => evidence.find(e => e.id === ref),
     end() { stop.abort(); speech?.dispose(); speech = null; },
