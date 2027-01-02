@@ -16,7 +16,15 @@ async function post(path, apiKey, body, signal, ms) {
   throw Object.assign(new Error(`OpenRouter: ${error?.message ? String(error.message).slice(0, 200).replace(/\.$/, '') : `HTTP ${res.status}`}`), { final: [401, 402, 403, 404].includes(res.status) && !busy });
 }
 
+// What a request cost in dollars, or undefined when that cannot be told. With the reader's own provider key OpenRouter
+// takes little or nothing itself and gives the provider's price apart.
+function costOf(usage) {
+  const upstream = usage?.cost_details?.upstream_inference_cost;
+  const cost = !usage?.is_byok ? usage?.cost : Number.isFinite(upstream) ? upstream + (usage.cost || 0) : undefined;
+  return Number.isFinite(cost) ? cost : undefined;
+}
+
 // Known secrets are removed from sentences. redactText leaves a value followed by a dot alone, as in code; here that dot ends a sentence.
 const redactProse = text => redactText(text.replace(/\.(?=\s|$)/g, ' .')).text.replace(/ \.(?=\s|$)/g, '.');
 
-module.exports = { post, redactProse };
+module.exports = { post, costOf, redactProse };

@@ -2,7 +2,6 @@
 // One story being told: asks for the script, keeps the pages and the speech ahead of the reader ready, and answers questions.
 // The page only reports where the reader is. Everything the next steps need is made before they get there.
 const { artist, aside, illustrator, picturedAside, readFirstPage, readPage, readAside } = require('./prompts');
-const { gridOf } = require('./pictures');
 const { pageData, profileFor, cleanResults } = require('./data');
 const { redactText } = require('../walkthrough/agent');
 const { MAX_ARG_PROMPT_BYTES } = require('../explain/cli');
@@ -20,11 +19,37 @@ const lastLine = e => e.startLine + e.text.split('\n').length - 1;
 const bytes = v => Buffer.byteLength(typeof v === 'string' ? v : JSON.stringify(v));
 const placeOf = e => `${e.rel}, lines ${e.startLine}-${lastLine(e)}${e.side === 'old' ? ', before the change' : ''}`;
 const numbered = e => ({ id: e.id, file: e.rel, ...(e.side === 'old' ? { side: 'before the change' } : {}), code: e.text.split('\n').map((l, i) => `${e.startLine + i}| ${l}`).join('\n') });
+const quoted = (html, name) => new RegExp(`["'\`]${name}["'\`]`).test(html);
+// What a page asks to have made. The art of a story saved by 0.10.0 has neither, so it is never painted again.
+const planned = ({ art }) => [...(art?.diagram ? [['diagram', art.diagram]] : []), ...(art?.objects || []).map(o => ['object', o])];
+
+// The files a page holds: the names they go by, what the artist is told of them and what the notebook is sent.
+function filesOf(sc) {
+  const { id, art, picture } = sc;
+  if (picture) { // from 0.10.0: one picture of several parts, which the notebook cuts up
+    const n = art.parts.length, names = art.parts.map(p => p.name);
+    return [{
+      file: id, names, bytes: picture,
+      offers: art.parts.map(p => ({ name: p.name, shows: p.look, kind: art.kind, shape: art.kind === 'sheet' ? 'square' : art.shape })),
+      message: { id, kind: art.kind, seeThrough: art.seeThrough, cols: n < 2 ? 1 : n < 5 ? 2 : 3, rows: n < 3 ? 1 : 2, names },
+    }];
+  }
+  return planned(sc).filter(([, plan]) => sc.held?.has(plan.name)).map(([, plan]) => {
+    const { name } = plan, file = `${id}-${name}`, { kind, shape, shows, boxes = {} } = sc.assets[name];
+    const found = kind === 'diagram' ? plan.parts.filter(p => Object.hasOwn(boxes, p.name)) : null; // the parts that were located
+    return {
+      file, names: [name], bytes: sc.held.get(name),
+      offers: [{ name, kind, shape, shows, ...(found ? { parts: found.map(p => ({ name: p.name, label: p.label })) } : {}) }],
+      message: { id: file, kind, seeThrough: kind === 'object', cols: 1, rows: 1, names: [name], ...(found ? { boxes: Object.fromEntries(found.map(p => [p.name, { label: p.label, box: boxes[p.name] }])) } : {}) },
+    };
+  });
+}
 
 // ask({ question?, instructions, validate, data, signal, timeoutMs }) makes one AI call: { status, payload, message }.
-// paint(art, signal) has a picture painted: a Buffer, or null when there is none to be had.
+// paint(diagram, signal) has a diagram painted: a Buffer, which may carry .boxes of its located parts, or null when there is none.
+// stock(object, signal) finds the picture of an object: a Buffer carrying .shape, .shows and .source, or null.
 // send(message) goes to the page. changed() runs when there is something new to save.
-function createStory({ question, ask, send, log, changed = () => {}, paint = async () => null }) {
+function createStory({ question, ask, send, log, changed = () => {}, paint = async () => null, stock = async () => null }) {
   const stop = new AbortController();
   let scenes = [], script = null, written = false, shown = false, evidence = [], results = null, voice = null, speech = null, here = { scene: 'cover', beat: 0 }, asking = null, pins = [], pictures = null;
   const live = () => !stop.signal.aborted;
@@ -50,37 +75,45 @@ function createStory({ question, ask, send, log, changed = () => {}, paint = asy
     const leftOut = evidence.filter(e => !fits.includes(e)).map(placeOf);
     return { ...materialFor([...fits.map(e => e.id), ...datasetIds]), ...(leftOut.length ? { leftOut } : {}) };
   }
-  const words = beats => beats.map(({ say, wait }) => ({ say, wait }));
+  const words = beats => beats.map(({ say, wait, sound }) => ({ say, wait, sound }));
   const outline = () => ({ title: script.title, look: script.look, ...(written ? {} : { note: 'The later pages are still being written.' }), pages: scenes.slice(1).map((s, i) => ({ page: i + 1, title: s.title, beats: words(s.beats), draw: s.draw })) });
 
   // Where a picture belongs, for the painter: an image model paints better when it knows what the picture is for.
   const aboutOf = sc => ({ story: script.title, page: sc.title, said: sc.beats.map(b => b.say).join(' '), look: script.look });
 
-  // Every picture is painted once, and one at a time: each costs money, and a model that fails is noticed before the next is
-  // asked for. One that could not be made is tried again when a page needs it again.
-  let painter = Promise.resolve(), bought = 0;
-  const paintFor = sc => sc.painting ||= painter = painter.then(() => (live() && scenes.includes(sc) && bought < (pictures?.most ?? Infinity) ? paint({ ...sc.art, about: aboutOf(sc) }, stop.signal) : null))
-    .catch(e => { if (live()) log(`Story picture for "${sc.title}": ${e.message}`); return null; })
-    .then(bytes => {
-      sc.painting = undefined;
-      if (!bytes || !live()) return;
-      bought++;
-      sc.picture = bytes;
-      changed();
-    });
-  const names = (html, { art }) => art.parts.some(p => new RegExp(`["'\`]${p.name}["'\`]`).test(html));
-  // What an artist is told about the pictures painted so far, those of its own page first.
-  const offer = sc => [sc, ...scenes.filter(s => s !== sc)].filter(s => s.picture).flatMap(({ art }) => art.parts.map(p => ({ name: p.name, shows: p.look, kind: art.kind, shape: art.kind === 'sheet' ? 'square' : art.shape })));
+  // Every asset is made once. Diagrams and objects each go one at a time: a model that fails is noticed before the next is
+  // asked for, and a quick search never waits behind a long painting. One that could not be made is tried again when a page
+  // needs it again. The bytes are kept with their page and apart from its plan, which setScript compares.
+  const queues = { diagram: Promise.resolve(), object: Promise.resolve() }, pending = new Map();
+  let bought = 0;
+  function make(sc, [kind, plan]) {
+    if (!pending.has(plan)) pending.set(plan, queues[kind] = queues[kind].then(() => {
+      if (!live() || !scenes.includes(sc)) return null;
+      if (kind === 'object') return stock(plan, stop.signal);
+      return bought < (pictures?.most ?? Infinity) ? paint({ ...plan, about: aboutOf(sc) }, stop.signal) : null;
+    }).catch(e => { if (live()) log(`Story ${kind} "${plan.name}": ${e.message}`); return null; })
+      .then(bytes => {
+        pending.delete(plan);
+        if (!bytes || !live()) return;
+        const { boxes, shape, shows, source } = bytes;
+        if (kind === 'diagram') bought++;
+        (sc.assets ||= {})[plan.name] = kind === 'diagram'
+          ? { kind, shape: plan.shape, shows: plan.idea || plan.look, ...(boxes ? { boxes } : {}) }
+          : { kind, shape: shape || 'square', shows: shows || plan.shows, ...(source ? { source } : {}) };
+        (sc.held ||= new Map()).set(plan.name, bytes);
+        changed();
+      }));
+    return pending.get(plan);
+  }
+  // What an artist is told about what has been made so far, that of its own page first.
+  const offer = sc => [sc, ...scenes.filter(s => s !== sc)].flatMap(filesOf).flatMap(f => f.offers);
 
   // ---- Pages ----
   function sendPage(sc) {
     const html = sc.html || plainPage(sc), wanted = id => sc.uses.includes(id) || new RegExp(`\\b${id}\\b`).test(html);
     const code = Object.fromEntries(evidence.filter(e => wanted(e.id)).map(e => [e.id, { text: e.text, startLine: e.startLine, name: e.rel, side: e.side }]));
     const data = Object.fromEntries((results?.datasets || []).filter(d => wanted(d.id)).map(d => [d.id, pageData(d)]));
-    const used = scenes.filter(s => s.picture && names(html, s)).map(({ id, art, picture }) => {
-      const { cols, rows } = gridOf(art);
-      return { id, kind: art.kind, seeThrough: art.seeThrough, cols, rows, names: art.parts.map(p => p.name), bytes: new Uint8Array(picture) };
-    });
+    const used = scenes.flatMap(filesOf).filter(f => f.names.some(n => quoted(html, n))).map(f => ({ ...f.message, bytes: new Uint8Array(f.bytes) }));
     sc.state = 'ready';
     changed();
     if (shown) send({ type: 'page', scene: sc.id, html, code, data, ...(used.length ? { pictures: used } : {}), ...(sc.failed ? { failed: sc.failed } : {}) });
@@ -94,11 +127,13 @@ function createStory({ question, ask, send, log, changed = () => {}, paint = asy
   async function draw(sc, broken) {
     sc.state = 'drawing';
     sc.tries = (sc.tries || 0) + 1;
-    // Painted before the artist is asked, so it is only ever told about pictures that exist: the page's own, and those of
-    // earlier pages its brief names.
-    const needs = scenes.slice(0, scenes.indexOf(sc) + 1).filter(s => s.art && !s.picture && (s === sc || s.art.parts.some(p => new RegExp(`\\b${p.name}\\b`, 'i').test(sc.draw))));
+    // Made before the artist is asked, so it is only ever told about what exists: the page's own, and those of earlier pages
+    // its brief names.
+    const needs = scenes.slice(0, scenes.indexOf(sc) + 1).flatMap(s => planned(s)
+      .filter(([, { name }]) => !s.held?.has(name) && (s === sc || new RegExp(`\\b${name}\\b`, 'i').test(sc.draw)))
+      .map(asset => make(s, asset)));
     if (needs.length) {
-      await Promise.all(needs.map(paintFor));
+      await Promise.all(needs);
       if (!live() || !scenes.includes(sc)) return;
     }
     const shows = offer(sc);
@@ -182,13 +217,23 @@ function createStory({ question, ask, send, log, changed = () => {}, paint = asy
     },
     // Everything needed to tell it again without asking an AI. Pages not drawn yet are drawn when the reader gets there.
     // The bytes of the pictures are not in it: painted() has those.
-    snapshot: () => ({ script, evidence, results, pins, at: here, scenes: scenes.map((sc, i) => ({ ...sc, state: sc.state === 'ready' && (i === 0 || sc.html) ? 'ready' : undefined, failed: undefined, tries: undefined, drawn: undefined, prevHtml: undefined, picture: undefined, painting: undefined, painted: sc.picture ? true : undefined, beats: words(sc.beats) })) }),
-    painted: () => Object.fromEntries(scenes.filter(sc => sc.picture).map(sc => [sc.id, sc.picture])),
+    snapshot: () => ({ script, evidence, results, pins, at: here, scenes: scenes.map((sc, i) => ({ ...sc, state: sc.state === 'ready' && (i === 0 || sc.html) ? 'ready' : undefined, failed: undefined, tries: undefined, drawn: undefined, prevHtml: undefined, picture: undefined, held: undefined, painted: sc.picture ? true : undefined, beats: words(sc.beats) })) }),
+    painted: () => Object.fromEntries(scenes.flatMap(filesOf).map(f => [f.file, f.bytes])),
     restore(saved, kept = {}) {
       ({ script, evidence, results, pins, scenes } = saved);
-      // A page whose picture is gone is drawn again, and so is every other page that used it.
-      for (const lost of scenes.filter(s => s.painted && !kept[s.id])) for (const sc of scenes) if (sc === lost || (sc.html && names(sc.html, lost))) sc.html = null;
-      for (const sc of scenes) { if (sc.painted && kept[sc.id]) sc.picture = kept[sc.id]; delete sc.painted; }
+      const lost = [];
+      for (const sc of scenes) {
+        if (sc.painted && kept[sc.id]) sc.picture = kept[sc.id];
+        else if (sc.painted) lost.push([sc, sc.art.parts.map(p => p.name)]);
+        delete sc.painted;
+        for (const name of Object.keys(sc.assets || {})) {
+          const bytes = kept[`${sc.id}-${name}`];
+          if (bytes) (sc.held ||= new Map()).set(name, bytes);
+          else { delete sc.assets[name]; lost.push([sc, [name]]); }
+        }
+      }
+      // A page whose file is gone is drawn again, and so is every other page that used it.
+      for (const [owner, names] of lost) for (const sc of scenes) if (sc === owner || (sc.html && names.some(n => quoted(sc.html, n)))) sc.html = null;
       for (const sc of scenes.slice(1)) if (!sc.html) { sc.state = undefined; sc.failed = undefined; sc.mended = undefined; }
       written = true;
       const last = scenes.at(-1), ended = saved.at.scene === last.id && saved.at.beat === last.beats.length - 1;

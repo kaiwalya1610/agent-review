@@ -1,24 +1,19 @@
 'use strict';
-// Pictures from an image model, for the few things a pen cannot draw. The writer asks for one in the script; here the
-// request is read, turned into a prompt and sent. Cutting the result into pieces is the notebook's work (cutout.js).
-const { redactText } = require('../walkthrough/agent');
-const { post, redactProse } = require('../openrouter');
+// Diagrams from an image model, for what a pen cannot draw: the writer asks for one in the script; here the request is read,
+// turned into a brief and painted, labels included. The objects a page asks for are read here too.
+const { post, costOf, redactProse } = require('../openrouter');
 
 const MODELS_URL = 'https://openrouter.ai/api/v1/images/models';
 const DEFAULT_MODEL = 'google/gemini-nano-banana-3';
-const MOST_PARTS = 6;
+const FEWEST_PARTS = 4, MOST_PARTS = 12, MOST_OBJECTS = 3; // objects: on one page
 const MOST_BYTES = 20_000_000;
 const MOST_SPEND = .5, UNPRICED = .15; // dollars for the pictures of one story; what one counts for when its price is not given
-const TRANSPARENCY = ['auto', 'cutout', 'opaque'];
-const KINDS = ['sheet', 'cutout', 'scene'];
-const KEY_COLOUR = 'pure magenta (#FF00FF)'; // none of the styles uses it; cutout.js looks for it
-// Things only the pen can draw, exactly and with their words. Asked for as an object, "decision trees" came back as saplings in a crate.
-const DIAGRAM = /\b(?:(?:decision|classification|regression|binary|search|syntax|boosted|branching)[ -]trees?|random[ -]forests?|neural[ -]net(?:work)?s?|state[ -]machines?|flow[ -]?charts?|(?:bar|pie|line)[ -](?:charts?|graphs?)|diagrams?|histograms?|scatter[ -]?plots?)\b/i;
+const RATIOS = { wide: '16:9', square: '1:1', tall: '3:4' };
 
 const PALETTE = 'Colours: blue-black ink, muted blue and warm yellow, with one stronger accent on what matters most. A colour the art direction gives a meaning keeps it.';
 // hint tells the writer when a style fits; prompt tells the image model how to paint it.
 const STYLES = {
-  notebook: { label: 'Notebook sketch', hint: 'everyday objects and people, fits every page', prompt: `A confident hand-drawn ink illustration from an engineer's notebook: lively outlines of uneven weight, light watercolour fills, a little cross-hatching for shade. ${PALETTE}` },
+  notebook: { label: 'Notebook sketch', hint: 'everyday objects and people, fits every page', prompt: `A confident hand-drawn ink illustration, the way an engineer sketches: lively outlines of uneven weight, light watercolour fills, a little cross-hatching for shade. ${PALETTE}` },
   isometric: { label: 'Isometric miniature', hint: 'services, servers and queues working together as a place', prompt: `An isometric miniature seen from above at 30 degrees, like a small tabletop model: clean solid forms, soft even light, crisp thin outlines. Every object has the same angle and scale. ${PALETTE}` },
   cutaway: { label: 'Cutaway', hint: 'how a mechanism works inside', prompt: `A technical cutaway illustration: the outer shell is sliced open so the working parts inside can be seen, with fine ink outlines and flat tinted surfaces. ${PALETTE}` },
   blueprint: { label: 'Blueprint', hint: 'structure and how parts fit together', prompt: 'An engineering drawing in fine, precise blue-black line work with pale blue tinted surfaces, showing construction and joints. No grid and no measurements.' },
@@ -27,66 +22,61 @@ const STYLES = {
 };
 
 const clean = (v, n) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, n) : '');
-const safe = (v, n) => clean(redactText(String(v ?? '')).text, n); // before it is cut short, which could leave half a key
-const nameOf = v => clean(v, 60).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^[^a-z]+/, '').slice(0, 31).replace(/-$/, '');
+const safe = (v, n) => clean(redactProse(String(v ?? '')), n); // before it is cut short, which could leave half a key
+const nameOf = v => safe(v, 60).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^[^a-z]+/, '').slice(0, 31).replace(/-$/, '');
+const listOf = v => (Array.isArray(v) ? v : []);
 
 // The writer's request, or null when it is not one. It must say what the pen could not do.
-function readArt(raw, { style, transparency }, taken) {
-  if (!KINDS.includes(raw?.kind) || !clean(raw.why, 300)) return null;
-  const parts = [], most = raw.kind === 'sheet' ? MOST_PARTS : 1;
-  for (const p of Array.isArray(raw.parts) ? raw.parts : []) {
-    const name = nameOf(p?.name), look = safe(p?.look, 1200), means = safe(p?.means, 200);
-    if (!name || !look || DIAGRAM.test(look) || taken.has(name) || parts.length === most) continue;
-    taken.add(name);
-    parts.push({ name, look, ...(means ? { means } : {}) });
+function readDiagram(raw, { style }, taken) {
+  const name = nameOf(raw?.name), look = safe(raw?.look, 1200);
+  if (!name || taken.has(name) || !look || !clean(raw.why, 300)) return null;
+  const parts = new Map(); // part names are unique inside their diagram
+  for (const p of listOf(raw.parts)) {
+    const part = { name: nameOf(p?.name), label: safe(p?.label, 40), look: safe(p?.look, 600) }, means = safe(p?.means, 200);
+    if (part.name && part.label && part.look && !parts.has(part.name) && parts.size < MOST_PARTS) parts.set(part.name, { ...part, ...(means ? { means } : {}) });
   }
-  if (!parts.length) return null;
+  if (parts.size < FEWEST_PARTS) return null;
+  taken.add(name);
   const idea = safe(raw.idea, 600);
   return {
-    kind: raw.kind === 'sheet' && parts.length === 1 ? 'cutout' : raw.kind,
+    name,
     style: Object.hasOwn(STYLES, style) ? style : Object.hasOwn(STYLES, raw.style) ? raw.style : 'notebook',
-    shape: ['wide', 'square', 'tall'].includes(raw.shape) ? raw.shape : raw.kind === 'scene' ? 'wide' : 'square',
-    seeThrough: raw.kind !== 'scene' && transparency !== 'opaque',
+    shape: Object.hasOwn(RATIOS, raw.shape) ? raw.shape : 'wide',
     ...(idea ? { idea } : {}),
-    parts,
+    look,
+    parts: [...parts.values()],
   };
 }
 
-function gridOf({ parts: { length: count } }) {
-  return { cols: count < 2 ? 1 : count < 5 ? 2 : 3, rows: count < 3 ? 1 : 2, count };
+// Plain things to be found in a picture library. room: how many the story may still have.
+function readObjects(raw, taken, room) {
+  const objects = [];
+  for (const o of listOf(raw)) {
+    const name = nameOf(o?.name), find = safe(o?.find, 200).split(' ').slice(0, 3).join(' ').slice(0, 60), shows = safe(o?.shows, 160);
+    if (!name || !find || !shows || taken.has(name) || objects.length >= Math.min(MOST_OBJECTS, room)) continue;
+    taken.add(name);
+    objects.push({ name, find, shows });
+  }
+  return objects;
 }
 
-// native: the model can leave the background out by itself. A model that cannot must never hear the word "transparent":
-// it paints the grey checkerboard that stands for it.
-// It reads as a brief to an illustrator: what the picture is for, then what is in it, then how it is made. art.about is
-// where it belongs: { story, page, said, look }, all of it words of the script.
-function picturePrompt({ about, idea, ...art }, native) {
-  const { cols, rows, count } = gridOf(art), one = count === 1, scene = art.kind === 'scene';
-  const across = ['', ['middle'], ['left', 'right'], ['left', 'middle', 'right']][cols], place = i => `${rows > 1 ? `${i < cols ? 'top' : 'bottom'} ` : ''}${across[i % cols]}`;
-  const shown = p => `${p.look}${p.means ? ` (It stands for ${p.means.replace(/\.$/, '')}.)` : ''}`;
-  const purpose = [
-    'Create an illustration for a spoken, illustrated walkthrough that explains a piece of software to a developer. It appears large on a cream notebook page while a narrator talks, with handwritten notes and arrows added around it afterwards. Its job is to make one idea click at a glance, and to be beautiful enough to remember.',
-    ...(about ? [`The walkthrough is called "${about.story}". This page is called "${about.page}".`, `While the picture is on the page, the narrator says: "${about.said}"`] : []),
-    ...(idea ? [`What the reader has to understand from the picture: ${idea}`] : []),
-    ...(about?.look ? [`Art direction of the whole walkthrough, to follow where it applies to this picture: ${about.look}`] : []),
-    'Technical words above have their software meaning. Use all of this to decide what to emphasise, which moment to show and how the parts relate. It is background for you: none of its words are written in the picture.',
-  ];
-  const subject = scene || one ? [shown(art.parts[0])]
-    : [`Exactly ${count} separate objects, spread out evenly on one shared background:`, ...art.parts.map((p, i) => `- ${place(i)}: ${shown(p)}`), ...(count < cols * rows ? [`- ${place(count)}: nothing, leave it empty`] : [])];
-  const composition = scene ? ['It fills the whole frame, edge to edge. One clear focal point, where the idea happens, with depth from front to back and one warm light from the side. One side stays calm and empty for handwritten notes.']
-    : one ? ['One complete object in the middle, filling about 75% of the picture, seen from the angle that shows best how it works. The part where the idea happens is the clearest and has the strongest colour. Nothing else is in the picture.']
-      : ['The objects are one family: the same hand, light, viewpoint and scale. Each is complete and stands alone, large, with wide empty space around it. They never touch or overlap.'];
-  const background = scene ? []
-    : !art.seeThrough ? ['The background is plain off-white paper, the same everywhere.']
-      : [native ? 'The background is fully transparent. No ground, no cast shadows.'
-        : `The whole background is one flat, even ${KEY_COLOUR}, a single unbroken surface that reaches all four edges of the picture, exactly the same everywhere, also in gaps and holes. No border, tiles, panels or dividing lines. No gradient, texture, ground, cast shadow, glow or reflection on it. Nothing in the ${one ? 'object' : 'objects'} is magenta or pink.`,
-      'A clean, even white outline runs around the whole shape of each object, like a die-cut sticker.'];
+// It reads as a brief to an illustrator: what the diagram is for, then what is in it, then how it is made. about is where it
+// belongs: { story, page, said, look }, all of it words of the script.
+function diagramPrompt({ about, idea, look, style, parts }) {
+  const shown = p => `- "${p.label}": ${p.look}${p.means ? ` (It stands for ${p.means.replace(/\.$/, '')}.)` : ''}`;
   return [
-    ['Purpose', purpose], ['Subject', subject], ['Composition', composition],
-    ['Style', [STYLES[art.style].prompt, 'The work of a skilled editorial illustrator: a strong, simple silhouette, believable materials, a few well-chosen details. It is made for this story, not clip art or an app icon.']],
-    ['Background', background],
-    ['Text', ['No words, letters, numbers, labels, logos, brand marks, signatures or watermarks anywhere.']],
-  ].filter(([, lines]) => lines.length).map(([name, lines]) => `${name}\n${lines.join('\n')}`).join('\n\n');
+    ['Purpose', [
+      'Create a diagram for a spoken, illustrated walkthrough that explains a piece of software to a developer. It appears large while a narrator talks and points at one part after another. Its job is to make how the parts work together click at a glance, and to be beautiful enough to remember.',
+      ...(about ? [`The walkthrough is called "${about.story}". This page is called "${about.page}".`, `While the diagram is on the page, the narrator says: "${about.said}"`] : []),
+      ...(idea ? [`What the reader has to understand from it: ${idea}`] : []),
+      ...(about?.look ? [`Art direction of the whole walkthrough, to follow where it applies here: ${about.look}`] : []),
+      'Technical words above have their software meaning. Use all of this to decide what to emphasise and how the parts relate. It is background for you: the only words in the picture are the labels below.',
+    ]],
+    ['Subject', [look, `Its ${parts.length} parts:`, ...parts.map(shown)]],
+    ['Composition', ['It fills the whole frame. The background is plain, even off-white paper to all four edges, with no page, binding, frame or desk. Every part is large, whole and clearly apart from the others, and how they connect is easy to follow.']],
+    ['Style', [STYLES[style].prompt, 'The work of a skilled technical illustrator: strong, simple forms, believable materials, a few well-chosen details. It is made for this project, not clip art or a row of icons.']],
+    ['Text', [`Write exactly these labels, spelled exactly so, each once, large and clear, next to or on its part: ${parts.map(p => `"${p.label}"`).join(', ')}.`, 'No other words, letters, numbers, logos, brand marks, signatures or watermarks anywhere.']],
+  ].map(([name, lines]) => `${name}\n${lines.join('\n')}`).join('\n\n');
 }
 
 // The image models and what each can do. Public, so no key is sent.
@@ -94,14 +84,14 @@ async function openRouterImageModels() {
   const res = await fetch(MODELS_URL, { signal: AbortSignal.timeout(15000) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return (await res.json()).data.map(({ id, name, supported_parameters: can = {} }) => ({
-    id, name: name || id, seeThrough: !!can.background?.values?.includes('transparent'), ratios: can.aspect_ratio?.values || [], formats: can.output_format?.values || [], sizes: can.resolution?.values || [],
+    id, name: name || id, ratios: can.aspect_ratio?.values || [], sizes: can.resolution?.values || [],
   })).sort((a, b) => a.id.localeCompare(b.id));
 }
 
 const ratioOf = r => { const [w, h] = r.split(':').map(Number); return w / h; };
-// The shape to ask for, or the nearest one the model has. It need not be exact: a sheet is cut by its proportions.
-function ratioFor(art, model) {
-  const { count } = gridOf(art), want = count > 4 ? '3:2' : count > 2 ? '1:1' : count === 2 ? '16:9' : { wide: '16:9', square: '1:1', tall: '3:4' }[art.shape];
+// The shape to ask for, or the nearest one the model has.
+function ratioFor(shape, model) {
+  const want = RATIOS[shape];
   if (!model) return want; // not on the list, or the list could not be had: every model known so far takes these
   const far = r => Math.abs(Math.log(ratioOf(r) / ratioOf(want)));
   return model.ratios.filter(r => ratioOf(r)).sort((a, b) => far(a) - far(b))[0];
@@ -111,18 +101,18 @@ const isPicture = b => b.subarray(0, 4).toString('hex') === '89504e47' || b.suba
 
 // models is the list above, or empty when it could not be had. Only settings the model is known to take are sent.
 // The words of the prompt come from an AI that read the reader's code, so known secrets are removed first.
-async function openRouterPicture(art, { apiKey, model, models, transparency }, signal) {
-  const known = models.find(m => m.id === model), native = art.seeThrough && transparency !== 'cutout' && !!known?.seeThrough, ratio = ratioFor(art, known);
+async function openRouterPicture(diagram, { apiKey, model, models }, signal) {
+  const known = models.find(m => m.id === model), ratio = ratioFor(diagram.shape, known);
   const res = await post('images', apiKey, {
-    model, prompt: redactProse(picturePrompt(art, native)),
+    model, prompt: redactProse(diagramPrompt(diagram)),
     ...(ratio ? { aspect_ratio: ratio } : {}),
-    ...(known?.sizes?.includes('2K') ? { resolution: '2K' } : {}), // a sheet is cut into pieces, and the notebook shows no more than this
-    ...(native ? { background: 'transparent', ...(known.formats.includes('png') ? { output_format: 'png' } : {}) } : {}),
+    ...(known?.sizes?.includes('2K') ? { resolution: '2K' } : {}), // the labels have to stay sharp, and the notebook shows no more than this
   }, signal, 180000); // a strong model takes its time
   const { data, usage } = await res.json(), picture = Buffer.from(data?.[0]?.b64_json || '', 'base64');
-  if (!isPicture(picture) || picture.length > MOST_BYTES) throw new Error('OpenRouter: the image model gave no picture that can be read');
-  if (Number.isFinite(usage?.cost)) picture.cost = usage.cost; // in dollars
+  const cost = costOf(usage);
+  if (!isPicture(picture) || picture.length > MOST_BYTES) throw Object.assign(new Error('OpenRouter: the image model gave no picture that can be read'), { cost }); // paid for all the same
+  if (cost !== undefined) picture.cost = cost; // in dollars
   return picture;
 }
 
-module.exports = { STYLES, TRANSPARENCY, DEFAULT_MODEL, MOST_SPEND, UNPRICED, readArt, gridOf, picturePrompt, openRouterImageModels, openRouterPicture };
+module.exports = { STYLES, DEFAULT_MODEL, MOST_SPEND, UNPRICED, MOST_BYTES, isPicture, readDiagram, readObjects, diagramPrompt, openRouterImageModels, openRouterPicture };
