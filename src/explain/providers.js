@@ -20,7 +20,7 @@ const PROVIDER_META = {
     kind: 'cli',
     defaultModel: '',
     deepModel: '',
-    isolation: 'Plan mode + sandbox · temp folder (read tools cannot be fully disabled)',
+    isolation: 'Plan mode + sandbox · temp folder (read tools cannot be fully disabled) · story research: reads this project and the web, no writing or commands',
   },
   codex: {
     id: 'codex',
@@ -29,7 +29,7 @@ const PROVIDER_META = {
     kind: 'cli',
     defaultModel: '',
     deepModel: '',
-    isolation: 'Read-only sandbox · ephemeral · no MCP/config · temp folder (reads not fully disabled)',
+    isolation: 'Read-only sandbox · ephemeral · no MCP/config · temp folder (reads not fully disabled) · story research: reads this project and the web, no writing',
   },
   claude: {
     id: 'claude',
@@ -38,7 +38,7 @@ const PROVIDER_META = {
     kind: 'cli',
     defaultModel: 'haiku',
     deepModel: 'sonnet',
-    isolation: 'All tools off · no MCP/hooks/sessions · temp folder',
+    isolation: 'All tools off · no MCP/hooks/sessions · temp folder · story research: reads this project and the web, no writing or commands',
   },
   openai: {
     id: 'openai',

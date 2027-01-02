@@ -1,12 +1,15 @@
 'use strict';
 // Runs user-installed coding-agent CLIs (Antigravity, Codex, Claude Code) as one-shot text models in an empty temp folder.
 // Each CLI runs with its strictest available non-interactive flags; the UI discloses each tool's isolation level honestly.
+// A story may also run one as a real agent, read-only and inside the project: see agent.js.
 const fs = require('fs'), os = require('os'), path = require('path');
 const { spawn } = require('child_process');
 const { CLI_IDS, PROVIDER_META } = require('./providers');
+const { agentCall, watchAgent } = require('./agent');
 
 const CLIS = Object.fromEntries(CLI_IDS.map(id => [id, { id, label: PROVIDER_META[id].label, bin: PROVIDER_META[id].bin }]));
 const MAX_OUT = 200000;
+const MAX_AGENT_LINE = 8_000_000; // one line of an agent's log can hold a whole web page
 const MAX_ARG_PROMPT_BYTES = 120000;
 
 // An app started from the Dock has no shell PATH, so look where these tools usually install.
@@ -65,7 +68,7 @@ function findAllClis(dirs, customPaths = {}, order = CLI_IDS) {
 const reason = text => String(text || '').trim().split('\n').filter(l => l.trim()).pop()?.replace(/^ERROR:\s*/, '').trim().slice(0, 140) || 'no answer';
 
 // With onLine, each finished line goes there and only the last one is returned.
-function run(cli, args, input, cwd, signal, ms, onLine) {
+function run(cli, args, input, cwd, signal, ms, onLine, maxOut = MAX_OUT) {
   const env = { ...process.env, PATH: binDirs().join(path.delimiter) };
   delete env.CLAUDECODE; delete env.CLAUDE_CODE_ENTRYPOINT; // a nested session would believe it runs inside Claude Code
   return new Promise((resolve, reject) => {
@@ -81,7 +84,7 @@ function run(cli, args, input, cwd, signal, ms, onLine) {
     child.stdout.on('data', d => {
       out += d;
       if (onLine) { const lines = out.split('\n'); out = lines.pop(); for (const l of lines) { onLine(l); last = l || last; } }
-      if (out.length > MAX_OUT && !over) { over = true; cleanup(); kill(); reject(new Error('answer too large')); }
+      if (out.length > maxOut && !over) { over = true; cleanup(); kill(); reject(new Error('answer too large')); }
     });
     child.stderr.on('data', d => { err = (err + d).slice(-4000); });
     child.stdin.on('error', () => {}); // the tool may exit before reading everything
@@ -97,9 +100,11 @@ function buildPrompt(instructions, data) {
 }
 
 // onText, if given, hears the reply so far while it is written. Only Claude Code can do that.
-async function runCli(cli, packet, signal, { deep = false, model = '', timeoutMs, onText } = {}) {
+// agent, if given, lets the tool use its own tools: { cwd, dirs, secrets, onStep, seen }.
+async function runCli(cli, packet, signal, { deep = false, model = '', timeoutMs, onText, agent } = {}) {
   const { instructions, ...data } = packet;
   const trimmedModel = typeof model === 'string' ? model.trim() : '';
+  if (agent) return runAgent(cli, instructions, data, signal, { model: trimmedModel, ms: timeoutMs || 600_000, agent });
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'vetted-ai-'));
   const ms = timeoutMs || (deep ? 90000 : 60000);
   try {
@@ -155,6 +160,23 @@ async function runCli(cli, packet, signal, { deep = false, model = '', timeoutMs
     }
 
     throw new Error(`unsupported CLI: ${cli.id}`);
+  } finally {
+    await fs.promises.rm(dir, { recursive: true, force: true });
+  }
+}
+
+// One run of the tool as an agent in the project's folder. Returns its last message.
+async function runAgent(cli, instructions, data, signal, { model, ms, agent }) {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'vetted-ai-'));
+  try {
+    const outFile = path.join(dir, 'last.txt'), prompt = buildPrompt(instructions, data);
+    if (cli.id === 'agy' && Buffer.byteLength(prompt, 'utf8') > MAX_ARG_PROMPT_BYTES) throw new Error('prompt too large');
+    const { args, input } = agentCall(cli, { instructions, data: JSON.stringify(data), prompt, model, ms, outFile, ...agent });
+    const watch = watchAgent(cli.id, agent);
+    const { code, err } = await run(cli, args, input, agent.cwd, signal, ms, watch.line, MAX_AGENT_LINE);
+    const said = cli.id === 'codex' ? await fs.promises.readFile(outFile, 'utf8').catch(() => '') : watch.said;
+    if (watch.error || (cli.id === 'codex' && code !== 0) || !said?.trim()) throw new Error(reason(watch.error || err));
+    return said;
   } finally {
     await fs.promises.rm(dir, { recursive: true, force: true });
   }

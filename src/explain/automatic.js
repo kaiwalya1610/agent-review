@@ -76,6 +76,7 @@ async function runEditorModel(vscode, model, packet, signal, timeoutMs = 45000, 
 
 async function runOneProvider(id, { vscode, context, cfg, packet, validate, signal, interactive, opts }) {
   const pCfg = cfg.providers?.[id] || {};
+  if (opts.round?.agent && !isCliId(id)) return { ok: false, skipped: true, error: 'has no tools for research' };
   if (id === 'openai') {
     if (!cfg.endpoint || !cfg.model) return { ok: false, skipped: true, error: 'not configured' };
     if (!cfg.authorized) return { ok: false, skipped: true, error: 'workspace access not authorized' };
@@ -104,7 +105,7 @@ async function runOneProvider(id, { vscode, context, cfg, packet, validate, sign
     if (!cli) return { ok: false, error: 'not installed' };
     let text;
     try {
-      text = await runCli(cli, packet, signal, { deep: opts.deep, model: pCfg.model, timeoutMs: opts.timeoutMs, onText: opts.round?.onText });
+      text = await runCli(cli, packet, signal, { deep: opts.deep, model: pCfg.model, timeoutMs: opts.timeoutMs, onText: opts.round?.onText, agent: opts.round?.agent });
     } catch (e) {
       if (signal.aborted) return { ok: false, aborted: true };
       return { ok: false, error: shortErr(e?.message) };
@@ -122,6 +123,7 @@ async function runOneProvider(id, { vscode, context, cfg, packet, validate, sign
 // Nothing is ever sent without consent, trust, and safe (non-secret) files.
 // opts: { deep, dirs, timeoutMs, round }. A round replaces the instructions and reply check and adds fields to the packet:
 // { instructions, validate, data, onText } for a question that may begin without any code (whole-project scope).
+// With round.agent a coding-agent CLI works as an agent, with its own tools. The other providers have none and are passed over.
 async function explain(vscode, context, cfg, request, signal, interactive = false, opts = {}) {
   const local = { status: 'local', message: 'Enable an AI provider to add a step-by-step explanation.' };
   if (!vscode.workspace.isTrusted) return { status: 'local', message: 'AI needs a trusted workspace.' };
