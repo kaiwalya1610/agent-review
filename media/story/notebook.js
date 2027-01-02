@@ -15,6 +15,8 @@
   let pinned = false; // the lines on the page are pinned in the file
   const undrawn = new Set(); // pages the reader chose to hear without their drawing
   const clips = new Map(), frames = new Map(), marks = new Map(), cuts = new Map();
+  const sounds = new Map(); // name to blob: URL
+  let soundsOn = false, due = null, effect = null; // due: the sound of a beat whose narration has not started yet
 
   const scene = () => scenes[at.s], beat = () => scene()?.beats[at.b];
   const keyOf = (sc, b) => `${sc.id}:${b}`;
@@ -41,7 +43,7 @@
     for (const pic of sent) {
       if (!cuts.has(pic.id)) cuts.set(pic.id, cutUp(pic).catch(() => []));
       const parts = await cuts.get(pic.id);
-      pic.names.forEach((name, i) => { if ([`"${name}"`, `'${name}'`, `\`${name}\``].some(q => html.includes(q))) found[name] = parts[i] || null; });
+      pic.names.forEach((name, i) => { if ([`"${name}"`, `'${name}'`, `\`${name}\``].some(q => html.includes(q))) found[name] = parts[i] ? { ...parts[i], boxes: pic.boxes } : null; });
     }
     return found;
   }
@@ -223,20 +225,34 @@
       else {
         // The words and the drawing are already up. If the clip is not here soon, read at a quiet pace instead.
         waitingFor = key;
-        held = setTimeout(() => { if (waitingFor === key) { waitingFor = null; track = quietTrack(b.say, ended); track.play(); } }, 5000);
+        held = setTimeout(() => { if (waitingFor === key) { waitingFor = null; track = quietTrack(b.say, ended); track.play(); sound(); } }, 5000);
         return;
       }
     }
     track.play();
+    sound();
   }
   function stopTrack() { clearTimeout(held); waitingFor = null; track?.stop(); track = null; }
 
+  // A beat's short sound, once, as its narration starts. What is not played then is not played later.
+  function sound() {
+    const url = sounds.get(due);
+    due = null;
+    if (!url || !soundsOn || !voice.on) return;
+    effect = new Audio(url);
+    effect.volume = .33; // under the narrator
+    Promise.resolve(effect.play()).catch(() => {}); // a sound that cannot be played is silence
+  }
+  const hush = () => { effect?.pause(); effect = null; };
+
   // ---- Moving through the story ----
-  function go(s, b, { instant = false } = {}) {
+  function go(s, b, { instant = false, first = false } = {}) {
     if (!scenes[s]) return;
-    const back = s < at.s || (s === at.s && b < at.b), turned = s !== at.s;
+    const back = s < at.s || (s === at.s && b < at.b), turned = s !== at.s, from = at;
     over = early = beatDone = false;
     at = { s, b: Math.max(0, Math.min(b, scenes[s].beats.length - 1)) };
+    hush();
+    due = playing && (first || s > from.s || (s === from.s && at.b > from.b)) ? beat().sound : null; // forward only
     if (answer && (scene().id === answer.id) !== !!answer.opened) answer = null; // left again, or come to by reading on
     if (!pending && !unanswered && (!answer || answer.opened)) $('reply').replaceChildren();
     stopTrack();
@@ -295,7 +311,7 @@
     $('turn').replaceChildren(el('span', 'try', text), next);
   }
   function finish() {
-    playing = false; over = true; stopTrack(); controls(); timeline();
+    playing = false; over = true; stopTrack(); hush(); controls(); timeline();
     const again = el('button', '', 'From the top');
     again.onclick = fromTheTop;
     $('turn').replaceChildren(el('span', 'hint', story.ideas.length ? 'That is the story, and it is saved. Pull on another thread:' : 'That is the story, and it is saved.'), ...story.ideas.map(q => {
@@ -319,6 +335,7 @@
     playing = false;
     clearTimeout(held); waitingFor = null;
     track?.pause();
+    hush();
     const f = frames.get(scene()?.id);
     if (f) tell(f, { type: 'play', on: false });
     controls();
@@ -418,7 +435,7 @@
   function coverAt() {
     [...$('opening').children].forEach((n, i) => n.classList.toggle('later', begun && i > at.b));
   }
-  $('start').onclick = () => { begun = true; $('start').hidden = true; playing = true; go(0, 0); $('play').focus(); };
+  $('start').onclick = () => { begun = true; $('start').hidden = true; playing = true; go(0, 0, { first: true }); $('play').focus(); };
   $('aloud').onchange = () => setVoice($('aloud').checked);
   $('otherVoice').onclick = () => post({ type: 'voiceSettings' });
   function showVoice() {
@@ -430,6 +447,7 @@
   }
   function setVoice(on) {
     voice.on = on;
+    if (!on) hush();
     showVoice();
     post({ type: 'voice', on });
     if (playing) startTrack(); else stopTrack();
@@ -459,7 +477,7 @@
     const sc = scene();
     if (!sc || sc.cover || sc.redrawing) return;
     sc.redrawing = true; sc.failed = ''; sc.page = null; sc.sent = (sc.sent || 0) + 1; // a page still being cut is stale
-    undrawn.delete(sc.id); drop(sc.id); stopTrack(); showPage();
+    undrawn.delete(sc.id); drop(sc.id); stopTrack(); hush(); showPage();
     post({ type: 'redraw', scene: sc.id });
   };
   $('giveUp').onclick = () => post({ type: 'cancel' });
@@ -560,7 +578,12 @@
     key(f, m) { if (f.sc === scene()) key(String(m.key), !!m.shift); },
   };
   const fromHost = {
-    kit(m) { kit = m; $('fonts').textContent = m.fonts; if (scenes.length) keepNear(); },
+    kit(m) {
+      kit = m; $('fonts').textContent = m.fonts;
+      for (const [name, bytes] of Object.entries(m.sounds || {})) sounds.set(name, URL.createObjectURL(new Blob([bytes], { type: 'audio/flac' })));
+      if (scenes.length) keepNear();
+    },
+    sounds(m) { soundsOn = !!m.on; if (!soundsOn) hush(); },
     status(m) { if (!story) { $('asked2').textContent = m.question || ''; $('waitTitle').textContent = 'Reading before the story starts'; $('waitText').textContent = m.text; } },
     story(m) {
       ({ story, voice } = m);
@@ -576,6 +599,7 @@
     // fresh: another voice reads from now on, so the clips made so far are of no use.
     voice(m) {
       const was = voice; voice = m.voice;
+      if (!voice.on) hush();
       showVoice();
       if (voice.rate !== was.rate) track?.rate(voice.rate);
       if (!m.fresh) return;

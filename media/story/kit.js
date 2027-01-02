@@ -280,7 +280,7 @@
         p.animate([{ strokeDasharray: `${len} ${len}`, strokeDashoffset: len }, { strokeDasharray: `${len} ${len}`, strokeDashoffset: 0 }], { duration: Math.max(180, part * 1.5), delay, easing: 'cubic-bezier(.45,.05,.4,1)', fill: 'backwards' });
       });
       // A painted picture settles in, with the border of a print.
-      for (const n of g.querySelectorAll('image,.mat')) n.animate([{ opacity: 0, scale: .92 }, { opacity: 1, scale: 1 }], { duration: 420, delay: wait, easing: 'ease-out', fill: 'backwards' });
+      for (const n of g.querySelectorAll('image,.mat,.tile')) n.animate([{ opacity: 0, scale: .92 }, { opacity: 1, scale: 1 }], { duration: 420, delay: wait, easing: 'ease-out', fill: 'backwards' });
       for (const t of g.querySelectorAll('foreignObject')) t.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 260, delay: wait + (paths.length ? total * .55 : 0), fill: 'backwards' });
     }
 
@@ -317,17 +317,27 @@
       image(name, x, y, w, h, o = {}) {
         const pic = boot.pictures[name];
         if (pic === undefined) throw missing('picture', name, boot.pictures);
-        if (!pic) return pen.box(x, y, w, h, o.label || name, o);
+        if (!pic) { const plain = pen.box(x, y, w, h, o.label || name, o); plain.part = () => plain; return plain; }
         const under = o.label ? 34 : 0, fit = Math.min(w / pic.w, (h - under) / pic.h), pw = pic.w * fit, ph = pic.h * fit;
-        const px = x + (w - pw) / 2, py = y + (h - under - ph) / 2, rim = pic.cut ? 0 : 9, scene = pic.kind === 'scene';
+        const tile = pic.kind === 'object' && pic.cut; // most icons are dark: in the dark theme one lies on light paper
+        const px = x + (w - pw) / 2, py = y + (h - under - ph) / 2, rim = tile ? 10 : pic.cut ? 0 : 9, scene = pic.kind === 'scene';
         const box = { x: px - rim, y: py - rim, w: pw + 2 * rim, h: ph + 2 * rim + under };
-        return item(box, { name: o.label || name, ...o }, g => {
+        const it = item(box, { name: o.label || name, ...o }, g => {
           g.classList.add(pic.cut ? 'cutout' : 'print');
           if (!scene) g.classList.add('shape');
-          if (rim) g.append(svgEl('rect', { class: 'mat', x: px - rim, y: py - rim, width: pw + 2 * rim, height: ph + 2 * rim, fill: 'var(--card)' }));
+          if (rim) g.append(svgEl('rect', { class: tile ? 'tile' : 'mat', x: px - rim, y: py - rim, width: pw + 2 * rim, height: ph + 2 * rim, ...(tile ? { rx: 14 } : { fill: 'var(--card)' }) }));
           g.append(svgEl('image', { href: pic.src, x: px, y: py, width: pw, height: ph, role: 'img', 'aria-label': o.label || name }));
           words(g, x, py + ph + rim, w, under, o.label, { ...o, size: 20 });
-        }, scene ? back() : root);
+        }, scene || pic.kind === 'diagram' ? back() : root);
+        // A painted diagram knows where its parts are. Each is something the pen can aim at, and moves with the picture.
+        const boxes = pic.boxes || {}, where = ([bx, by, bw, bh]) => ({ x: px + it.at[0] + bx * pw, y: py + it.at[1] + by * ph, w: bw * pw, h: bh * ph });
+        if (Object.keys(boxes).length) it.parts = () => Object.values(boxes).map(p => ({ label: p.label, ...where(p.box) }));
+        it.part = part => {
+          if (!it.parts) return it;
+          if (!Object.hasOwn(boxes, part)) throw missing('part', part, boxes);
+          return { of: it, links: it.links, get at() { return it.at; }, now: () => where(boxes[part].box) };
+        };
+        return it;
       },
       // x, y is the top left corner. With no width the line does not wrap.
       text(x, y, text, o = {}) {
@@ -359,6 +369,7 @@
         return it;
       },
       mark(target, kind = 'circle', o = {}) {
+        if (kind === 'spotlight') return spotlight(target, o);
         const opts = { color: kind === 'highlight' ? 'marker' : 'red', width: 3, ...o };
         const box = grow(boxOf(target), o.pad ?? (kind === 'circle' ? 14 : 6)), { x, y, w, h } = box;
         const [x0, y0] = target?.links ? target.at : [0, 0], it = item(box, { ms: 520, ...opts }, g => {
@@ -416,6 +427,24 @@
       on: (el, o) => makePen(el, o),
     };
 
+    // Dims all but the target. For a part only its diagram is dimmed, under the pen's lines; else the whole page is.
+    // It lasts for its own beat unless told otherwise: a second one would dim the first one's hole.
+    function spotlight(target, o) {
+      const pic = target?.of, area = pic ? pic.now() : { x: 0, y: 0, w: 1920, h: 1080 }; // as large as a page can grow
+      const shade = svgEl('path', { 'fill-rule': 'evenodd', stroke: 'none' }); // no stroke: it fades in, it is not drawn
+      const cut = () => shade.setAttribute('d', rounded(grow(area, 40), 0) + rounded(grow(boxOf(target), o.pad ?? 12), 18));
+      cut();
+      const [x0, y0] = target?.links ? target.at : [0, 0], it = item(boxOf(target), { ms: 420, ...o, until: o.until ?? o.beat, click: null, drag: null }, g => {
+        g.classList.add('spot');
+        const view = svgEl('svg', { x: area.x, y: area.y, width: area.w, height: area.h, viewBox: `${area.x} ${area.y} ${area.w} ${area.h}` }); // cuts the blur off at the edge
+        view.append(shade);
+        g.append(view);
+      }, pic ? (defaults.into ? back() : pic.g.parentElement) : root); // a layer keeps its own: its beats, its clear()
+      // Over a picture all of it moves along. Over the page only the hole does, or the page's edge would be left bright.
+      target?.links?.push(pic ? () => it.put(target.at[0] - x0, target.at[1] - y0) : cut);
+      return it;
+    }
+
     function drawArrow(g, p, q, o) {
       const [x1, y1] = p, [x2, y2] = q, len = Math.hypot(x2 - x1, y2 - y1) || 1, bend = (o.bend || 0) * len;
       const mx = (x1 + x2) / 2 - ((y2 - y1) / len) * bend, my = (y1 + y2) / 2 + ((x2 - x1) / len) * bend, L = look(o);
@@ -444,6 +473,10 @@
 
   const span = pts => { const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]), x = Math.min(...xs), y = Math.min(...ys); return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y }; };
   const grow = (b, p) => ({ x: b.x - p, y: b.y - p, w: b.w + 2 * p, h: b.h + 2 * p });
+  const rounded = ({ x, y, w, h }, radius) => {
+    const r = Math.max(0, Math.min(radius, w / 2, h / 2)), turn = (dx, dy) => `a${r} ${r} 0 0 1 ${dx} ${dy}`;
+    return `M${x + r} ${y}h${w - 2 * r}${turn(r, r)}v${h - 2 * r}${turn(-r, r)}h${2 * r - w}${turn(-r, -r)}v${2 * r - h}${turn(r, -r)}z`;
+  };
   function boxOf(t) {
     if (t?.now) return t.now();
     if (t?.box) return t.box;
@@ -622,6 +655,8 @@
   // The words inside what the reader circled.
   function textIn(r) {
     const seen = [], hit = b => b.width && b.left < r.x + r.w && b.right > r.x && b.top < r.y + r.h && b.bottom > r.y;
+    const parts = partsIn(r); // painted labels are not text, so the parts circled say theirs
+    if (parts.length) seen.push(parts.join(', '));
     const walk = document.createTreeWalker(page, NodeFilter.SHOW_TEXT), range = document.createRange();
     while (walk.nextNode() && seen.join(' ').length < 600) {
       const n = walk.currentNode;
@@ -630,6 +665,14 @@
       if ([...range.getClientRects()].some(hit)) seen.push(n.data.trim());
     }
     return seen.join(' ').slice(0, 600);
+  }
+
+  // The labels of the diagram parts whose middle is inside the circle, and of the smallest one the circle's middle is in.
+  function partsIn(r) {
+    const within = (b, x, y) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h, size = p => p.w * p.h;
+    const all = [...page.querySelectorAll('g')].filter(g => g.item?.parts && !g.closest('.off')).flatMap(g => g.item.parts()).sort((a, b) => size(a) - size(b));
+    const under = all.find(p => within(p, r.x + r.w / 2, r.y + r.h / 2));
+    return [...new Set(all.filter(p => p === under || within(r, p.x + p.w / 2, p.y + p.h / 2)).map(p => p.label))];
   }
 
   document.addEventListener('keydown', e => {
@@ -652,7 +695,7 @@
   function reach() {
     let right = W, bottom = H;
     for (const n of page.querySelectorAll('*')) {
-      if (n.closest('real-code ol') || n.tagName === 'SCRIPT' || n.tagName === 'STYLE' || n.id === 'ink' || n.id === 'pen-scenes') continue;
+      if (n.closest('real-code ol, .spot') || n.tagName === 'SCRIPT' || n.tagName === 'STYLE' || n.id === 'ink' || n.id === 'pen-scenes') continue;
       if (n.closest('#pen-scenes') && /^(g|rect)$/i.test(n.tagName)) continue; // the rim of a full-page scene must not shrink the page
       const b = n.getBoundingClientRect();
       if (!b.width || !b.height || b.width > 4000) continue;
