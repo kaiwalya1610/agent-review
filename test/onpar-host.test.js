@@ -972,6 +972,69 @@ test('a story uses and opens the real source, never the copy in an agent worktre
   assert.ok(['a.js', 'b.js'].map(f => path.join(p.root, f)).includes(h.shown[0].u.uri.fsPath), h.shown[0].u.uri.fsPath);
 });
 
+// The agent is a stand-in for Codex that logs one search and hands in notes; the editor model writes and draws.
+const AGENT_NOTES = { facts: [{ fact: 'It fell.', from: ['s1'] }], example: 'BH', sources: [{ id: 's1', title: 'Report', url: 'https://esa.int/r' }, { id: 's2', title: 'Never seen', url: 'https://made.up/' }], read: [{ file: 'b.js', lines: [1, 2] }, { file: '.env' }], open: [] };
+async function researchHost(t, { chain = ['codex', 'editor'], fail = false } = {}) {
+  const p = await project(FILES, { git: true }), bin = fs.mkdtempSync(path.join(os.tmpdir(), 'art-agent-bin-')), codex = path.join(bin, 'codex'), ran = path.join(bin, 'ran');
+  fs.writeFileSync(codex, `#!${process.execPath}
+const fs = require('fs'), argv = process.argv.slice(2); let stdin = '';
+process.stdin.on('data', d => stdin += d).on('end', () => {
+  const agent = argv.includes('--json');
+  fs.appendFileSync(${JSON.stringify(ran)}, JSON.stringify({ agent, cwd: process.cwd(), stdin }) + '\\n');
+  if (!agent || ${fail}) { console.log(JSON.stringify({ type: 'turn.failed', error: { message: 'usage limit' } })); process.exit(1); }
+  console.log(JSON.stringify({ type: 'item.completed', item: { type: 'web_search', action: { query: 'ariane' }, results: [{ url: 'https://esa.int/r' }] } }));
+  fs.writeFileSync(argv[argv.indexOf('-o') + 1], ${JSON.stringify(JSON.stringify(AGENT_NOTES))});
+});`, { mode: 0o755 });
+  p.global.set('agentReview.aiProviders', { order: chain, fallback: true, providers: Object.fromEntries(chain.map(id => [id, { enabled: true, ...(id === 'codex' ? { binaryPath: codex } : {}) }])) });
+  h.reply = packet => (packet.instructions === writer(false, null, true) ? STORY : storyReply(packet));
+  const opened = [];
+  vs.env.openExternal = async u => { opened.push(u); };
+  t.after(() => { delete vs.env.openExternal; });
+  return { ...p, opened, runs: () => (fs.existsSync(ran) ? fs.readFileSync(ran, 'utf8').trim().split('\n').map(l => JSON.parse(l)) : []) };
+}
+const askTopic = (p, over = {}) => p.r.handleWalkthrough({ action: 'explore', question: 'how did ariane 5 fail?', format: 'story', research: true, ...over });
+
+test('a researched story about a topic that is not in the code is told from the notes, with the real lines they point at and the sources that were seen', async t => {
+  const p = await researchHost(t), { r } = p;
+  await askTopic(p);
+  const [run] = p.runs(), sent = sentWith(writer(false, null, true));
+  assert.deepEqual([run.agent, run.cwd], [true, fs.realpathSync(p.root)]);
+  assert.match(run.stdin, /how did ariane 5 fail/);
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].research.sources.map(s => s.title), ['Report']);
+  assert.deepEqual(sent[0].evidence.map(e => e.rel), ['b.js']); // never the secret file
+  const { view } = r.wt.project();
+  assert.deepEqual([view.story, view.sources, view.unresearched], [true, [{ title: 'Report', site: 'esa.int' }], undefined]);
+  await r.handleWalkthrough({ action: 'openWebSource', index: 0 });
+  for (const index of [1, -1, '0', 'sources']) await r.handleWalkthrough({ action: 'openWebSource', index });
+  assert.equal(p.opened.length, 1);
+  const tab = h.panels[0];
+  tab.say({ type: 'ready' });
+  assert.ok(got(tab, 'status').some(m => m.text === 'Searching the web: ariane'), JSON.stringify(got(tab, 'status')));
+});
+
+test('when research fails a question about a change is still told from its code, and says so; a topic with nothing else says why not', async t => {
+  const p = await researchHost(t, { fail: true }), { r } = p;
+  await askStory(p, { research: true });
+  assert.equal(r.wt.project().view.story, true);
+  assert.match(r.wt.project().view.unresearched, /usage limit/);
+  assert.equal(sentWith(writer(false)).length, 1);
+  h.packets.length = 0;
+  await askTopic(p);
+  assert.match(JSON.stringify(r.wt.project().view), /usage limit/);
+  assert.deepEqual(h.packets, []);
+});
+
+test('research is only what the page asks for by name, and only a coding agent does it', async t => {
+  const p = await researchHost(t);
+  await askStory(p, { research: 'yes' });
+  assert.deepEqual(p.runs().filter(x => x.agent), []);
+  const q = await researchHost(t, { chain: ['editor'] });
+  await askTopic(q);
+  assert.match(JSON.stringify(q.r.wt.project().view), /Research needs Antigravity, Codex or Claude Code/);
+  assert.deepEqual(h.packets, []);
+});
+
 test('the page can open only code that is evidence, and set only known speeds', async t => {
   const p = await told(), { r, tab } = p, { getConfiguration, openTextDocument } = vs.workspace, updates = [];
   t.after(() => Object.assign(vs.workspace, { getConfiguration, openTextDocument }));
